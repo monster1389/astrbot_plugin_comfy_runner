@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -13,9 +15,13 @@ from astrbot.api import logger
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
-from ..infra.comfy import ArtifactRef, OutputError, artifact_ref, ensure_success
-from ..infra.config import CONTRACT_SUFFIX, WORKFLOW_SUFFIX
+from ..infra.comfy import ComfyError, artifact_ref, ensure_success
+from ..infra.sqlite import StoredArtifact
 
+CONTRACT_SUFFIX = ".tool.json"
+WORKFLOW_SUFFIX = ".json"
+LEGACY_SUFFIXES = (".steps.json", ".lora.json")
+OBJECT_INFO_TIMEOUT_SECONDS = 4.0
 SCHEMA_RELATIVE_PATH = Path("schemas") / "tool-contract-v1.schema.json"
 JSON_TYPES = {
     "string": "string",
@@ -43,6 +49,10 @@ _DATE_TOKEN_RE = re.compile(r"yyyy|yy|MM|M|dd|d|HH|H|hh|h|mm|m|ss|s")
 
 class ContractError(ValueError):
     """工具契约不合法，消息面向管理员。"""
+
+
+class OutputError(ComfyError):
+    """执行完成但声明的正式产物不完整。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -978,77 +988,51 @@ def _with_name_errors(reports: list[ContractReport]) -> list[ContractReport]:
         for report in reports
     ]
 
-@dataclass(frozen=True, slots=True)
-class FileArtifact:
-    """一个待按需拉取的文件类正式产物。"""
-
-    output: str
-    type: str
-    ref: ArtifactRef
-
-    @property
-    def suffix(self) -> str:
-        """产物文件的扩展名。"""
-        return Path(self.ref.filename).suffix
-
-    @property
-    def filename(self) -> str:
-        """产物在 ComfyUI 里的原文件名。"""
-        return Path(self.ref.filename).name
-
-
-@dataclass(frozen=True, slots=True)
-class TextArtifact:
-    """一个从执行结果直接取到的文本正式产物。"""
-
-    output: str
-    text: str
-
-
-Artifact = FileArtifact | TextArtifact
-
-
-@dataclass(frozen=True, slots=True)
-class ExecutionResult:
-    """一次执行的产物集合。"""
-
-    prompt_id: str
-    artifacts: tuple[Artifact, ...]
-
 def extract_execution_result(
     contract: ToolContract,
-    prompt_id: str,
     entry: dict[str, Any],
-) -> ExecutionResult:
+) -> tuple[StoredArtifact, ...]:
     """从 ComfyUI ``history`` 条目里提取并校验全部正式产物。
 
     Args:
         contract: 工具契约。
-        prompt_id: 任务 ID。
         entry: ``history`` 里的任务结果。
 
     Returns:
-        结构化的产物元数据集合。
+        结构化的产物元数据元组。
 
     Raises:
         ExecutionFailed: 执行状态为失败。
         ExecutionUnknown: 执行状态不完整。
         OutputError: 声明的产物缺失、为空或结构不符。
     """
-    artifacts: list[Artifact] = []
+    artifacts: list[StoredArtifact] = []
     for output, mapping, index, value in declared_outputs(contract, entry):
+        seq = len(artifacts) + 1
         if mapping.type == TEXT_OUTPUT_TYPE:
             if not isinstance(value, str) or not value:
                 raise OutputError(f"产物 {output} 的第 {index} 项不是文本")
-            artifacts.append(TextArtifact(output=output, text=value))
+            artifacts.append(
+                StoredArtifact(
+                    index=seq,
+                    output=output,
+                    type=TEXT_OUTPUT_TYPE,
+                    text=value,
+                )
+            )
             continue
         ref = artifact_ref(value)
         if ref is None:
             raise OutputError(f"产物 {output} 的第 {index} 项不是可下载的产物")
         artifacts.append(
-            FileArtifact(output=output, type=mapping.type, ref=ref)
+            StoredArtifact(
+                index=seq,
+                output=output,
+                type=mapping.type,
+                ref=ref,
+            )
         )
-    return ExecutionResult(prompt_id=prompt_id, artifacts=tuple(artifacts))
+    return tuple(artifacts)
 
 
 def apply_arguments(
@@ -1108,3 +1092,691 @@ def declared_outputs(
         for index, value in enumerate(values, start=1):
             items.append((name, mapping, index, value))
     return items
+
+
+def is_aux_file(filename: str) -> bool:
+    """判断是否是工作流的附属文件。
+
+    Args:
+        filename: 工作流目录里的文件名。
+
+    Returns:
+        契约、步数覆盖或 LoRA 清单文件返回 True。
+    """
+    return filename.endswith((CONTRACT_SUFFIX, *LEGACY_SUFFIXES))
+
+
+def is_safe_stem(stem: str) -> bool:
+    """判断工作流 stem 能否安全地拼成目录里的文件名。
+
+    Args:
+        stem: 工作流文件名去掉 ``.json`` 的部分。
+
+    Returns:
+        非空、不含路径分隔与 ``..``、不以点开头、不是附属文件时返回 True。
+    """
+    if not stem or stem.startswith("."):
+        return False
+    if "/" in stem or "\\" in stem or ".." in stem:
+        return False
+    return not is_aux_file(f"{stem}{WORKFLOW_SUFFIX}")
+
+
+class WorkflowCatalog:
+    """管理工作流目录的配对、事务保存回滚、节点结构解析与远端定义核对。"""
+
+    def __init__(
+        self,
+        workflow_dir: Path,
+        plugin_dir: Path,
+        fetch_object_info: Callable[[str], Awaitable[dict[str, Any]]],
+        *,
+        object_info_timeout: float = OBJECT_INFO_TIMEOUT_SECONDS,
+    ) -> None:
+        """初始化工作流目录管理器。
+
+        Args:
+            workflow_dir: 存放工作流与工具契约的目录。
+            plugin_dir: 插件源目录，用于读取契约 Schema。
+            fetch_object_info: 按节点类型查询 ComfyUI 节点定义的异步回调。
+            object_info_timeout: 单次节点定义查询的超时秒数。
+        """
+        self.workflow_dir = workflow_dir
+        self.plugin_dir = plugin_dir
+        self._fetch_object_info = fetch_object_info
+        self._object_info_timeout = object_info_timeout
+        self._node_def_cache: dict[str, dict[str, Any]] = {}
+
+    def clear_node_cache(self) -> None:
+        """清空进程级节点定义缓存。"""
+        self._node_def_cache.clear()
+
+    def stems(self) -> list[str]:
+        """列出目录内全部工作流与孤立契约的 stem。"""
+        found: list[str] = []
+        if self.workflow_dir.exists():
+            for path in sorted(self.workflow_dir.glob(f"*{WORKFLOW_SUFFIX}")):
+                if is_aux_file(path.name):
+                    continue
+                found.append(path.name[: -len(WORKFLOW_SUFFIX)])
+        for path in discover_contracts(self.workflow_dir):
+            stem = path.name[: -len(CONTRACT_SUFFIX)]
+            if stem not in found:
+                found.append(stem)
+        return found
+
+    def inspect_all(self) -> list[ContractReport]:
+        """执行本地契约全量检查。"""
+        return inspect_contracts(self.workflow_dir, self.plugin_dir)
+
+    async def inspect_with_remote(
+        self,
+        *,
+        refresh: bool = False,
+    ) -> list[ContractReport]:
+        """执行本地检查并并发附带 ComfyUI 远端节点定义核对。
+
+        Args:
+            refresh: 是否忽略进程级缓存重新拉取远端定义。
+
+        Returns:
+            附带远端核对结果的契约检查报告列表。
+        """
+        reports = self.inspect_all()
+        graphs: dict[Path, dict[str, Any]] = {}
+        class_types: set[str] = set()
+        for report in reports:
+            contract = report.contract
+            if contract is None:
+                continue
+            try:
+                graph = read_workflow(contract.workflow_path)
+            except ContractError:
+                continue
+            graphs[report.path] = graph
+            class_types.update(_class_types(graph, _contract_node_ids(contract)))
+
+        if not class_types:
+            return reports
+
+        node_defs, failures = await self._node_definitions(
+            class_types,
+            {},
+            refresh=refresh,
+        )
+        checked: list[ContractReport] = []
+        for report in reports:
+            contract = report.contract
+            graph = graphs.get(report.path)
+            if contract is None or graph is None:
+                checked.append(report)
+                continue
+            errors = remote_target_errors(contract, graph, node_defs, failures)
+            checked.append(
+                replace(report, errors=report.errors + tuple(errors))
+                if errors
+                else report
+            )
+        return checked
+
+    async def list_items(
+        self,
+        *,
+        remote: bool = False,
+        refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """生成目录内全部工作流与契约的列表视图。
+
+        Args:
+            remote: 是否附带 ComfyUI 节点定义核对。
+            refresh: 是否清空进程级节点定义缓存后重新拉取。
+
+        Returns:
+            工作流状态字典列表。
+        """
+        reports = {report.path: report for report in self.inspect_all()}
+        if remote and refresh:
+            self.clear_node_cache()
+        request_cache: dict[str, dict[str, Any] | str] = {}
+        return [
+            await self._item(stem, reports, remote, request_cache)
+            for stem in self.stems()
+        ]
+
+    async def detail(
+        self,
+        stem: str,
+        *,
+        remote: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any] | None:
+        """读取单个工作流的节点、契约、校验结果与模型视图。
+
+        Args:
+            stem: 工作流 stem。
+            remote: 是否附带 ComfyUI 节点定义核对。
+            refresh: 是否忽略进程级缓存重新拉取。
+
+        Returns:
+            详情字典；工作流与契约都不存在时返回 None。
+        """
+        workflow_path = self.workflow_dir / f"{stem}{WORKFLOW_SUFFIX}"
+        contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+        has_workflow = workflow_path.is_file()
+        has_contract = contract_path.is_file()
+        if not has_workflow and not has_contract:
+            return None
+
+        reports = {report.path: report for report in self.inspect_all()}
+        report = reports.get(contract_path)
+        contract = report.contract if report is not None else None
+        errors = list(report.errors) if report is not None else []
+
+        graph: dict[str, Any] = {}
+        nodes: list[dict[str, Any]] = []
+        if has_workflow:
+            try:
+                graph = read_workflow(workflow_path)
+            except ContractError as exc:
+                if contract is None:
+                    errors.append(str(exc))
+            else:
+                nodes = _nodes(graph)
+
+        if remote and graph:
+            await self._attach_remote(
+                nodes,
+                graph,
+                contract,
+                errors,
+                refresh=refresh,
+            )
+
+        preview = None
+        if contract is not None and graph and not errors:
+            preview = contract_view(contract, graph)
+
+        raw_contract = _read_json_object(contract_path) if has_contract else None
+        return {
+            "stem": stem,
+            "has_workflow": has_workflow,
+            "has_contract": has_contract,
+            "nodes": nodes,
+            "contract": raw_contract,
+            "ok": not errors,
+            "errors": errors,
+            "inspect_preview": preview,
+        }
+
+    def save_workflow(
+        self,
+        stem: str,
+        data: Any,
+        filename: str,
+        reload_fn: Callable[[], tuple[str, ...]],
+    ) -> None:
+        """校验并写入一份工作流文件，再执行热刷新。
+
+        Args:
+            stem: 工作流 stem。
+            data: 已解析的 JSON 数据。
+            filename: 原始文件名，用于错误定位。
+            reload_fn: 热刷新回调。
+
+        Raises:
+            ContractError: 工作流格式不合法或会破坏已有同名契约。
+        """
+        validate_workflow_data(data, filename)
+        contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+        if contract_path.is_file():
+            refusal = self._upload_conflict(contract_path, data)
+            if refusal is not None:
+                raise ContractError(refusal)
+
+        workflow_path = self.workflow_dir / f"{stem}{WORKFLOW_SUFFIX}"
+        workflow_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        reload_fn()
+
+    def save_contract(
+        self,
+        stem: str,
+        contract_data: dict[str, Any],
+        reload_fn: Callable[[], tuple[str, ...]],
+    ) -> None:
+        """校验并事务保存一份工具契约，热刷新失败时自动回滚磁盘。
+
+        Args:
+            stem: 工作流 stem。
+            contract_data: 契约 JSON 对象。
+            reload_fn: 热刷新回调。
+
+        Raises:
+            FileNotFoundError: 对应的工作流文件不存在。
+            ContractError: 契约校验失败、工具名冲突或热刷新失败。
+        """
+        workflow_path = self.workflow_dir / f"{stem}{WORKFLOW_SUFFIX}"
+        if not workflow_path.is_file():
+            raise FileNotFoundError(f"工作流 {workflow_path.name} 不存在")
+
+        contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+        schema = load_contract_schema(self.plugin_dir)
+        contract = parse_contract_data(contract_path, contract_data, schema)
+        problems = validate_contract(contract)
+        problems.extend(self._duplicate_name_errors(contract_path, contract, schema))
+        if problems:
+            raise ContractError("\n".join(problems))
+
+        serialized = json.dumps(contract_data, ensure_ascii=False, indent=2) + "\n"
+        previous = (
+            contract_path.read_text(encoding="utf-8")
+            if contract_path.is_file()
+            else None
+        )
+        contract_path.write_text(serialized, encoding="utf-8")
+        try:
+            reload_fn()
+        except ContractError:
+            _restore_text(contract_path, previous)
+            raise
+
+    async def preview_contract(
+        self,
+        stem: str,
+        contract_data: dict[str, Any],
+        *,
+        remote: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """在不写盘的情况下校验一份契约并生成模型视图。
+
+        Args:
+            stem: 工作流 stem。
+            contract_data: 契约 JSON 对象。
+            remote: 是否附带远端节点定义核对。
+            refresh: 是否忽略进程级缓存重新拉取。
+
+        Returns:
+            含 ``ok``、``errors`` 与 ``inspect_preview`` 的字典。
+        """
+        contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+        schema = load_contract_schema(self.plugin_dir)
+        try:
+            contract = parse_contract_data(contract_path, contract_data, schema)
+        except ContractError as exc:
+            return {
+                "ok": False,
+                "errors": str(exc).splitlines(),
+                "inspect_preview": None,
+            }
+
+        errors = validate_contract(contract)
+        errors.extend(self._duplicate_name_errors(contract_path, contract, schema))
+        graph: dict[str, Any] = {}
+        try:
+            graph = read_workflow(contract.workflow_path)
+        except ContractError:
+            graph = {}
+        if remote and graph:
+            node_defs, failures = await self._node_definitions(
+                _class_types(graph, _contract_node_ids(contract)),
+                {},
+                refresh=refresh,
+            )
+            errors.extend(remote_target_errors(contract, graph, node_defs, failures))
+
+        preview = contract_view(contract, graph) if not errors and graph else None
+        return {
+            "ok": not errors,
+            "errors": errors,
+            "inspect_preview": preview,
+        }
+
+    def delete_entry(
+        self,
+        stem: str,
+        scope: str,
+        reload_fn: Callable[[], tuple[str, ...]],
+    ) -> None:
+        """删除工具契约或连同工作流文件一并删除，随后热刷新。
+
+        Args:
+            stem: 工作流 stem。
+            scope: ``contract`` 或 ``all``。
+            reload_fn: 热刷新回调。
+
+        Raises:
+            FileNotFoundError: 目标文件不存在。
+            ContractError: 删除范围不合法。
+        """
+        workflow_path = self.workflow_dir / f"{stem}{WORKFLOW_SUFFIX}"
+        contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+        if scope == "contract":
+            if not contract_path.is_file():
+                raise FileNotFoundError(f"工具契约 {contract_path.name} 不存在")
+            contract_path.unlink()
+            reload_fn()
+            return
+        if scope == "all":
+            if not contract_path.is_file() and not workflow_path.is_file():
+                raise FileNotFoundError(f"工作流 {stem} 不存在")
+            contract_path.unlink(missing_ok=True)
+            workflow_path.unlink(missing_ok=True)
+            reload_fn()
+            return
+        raise ContractError("删除范围只能是 contract 或 all")
+
+    async def _item(
+        self,
+        stem: str,
+        reports: dict[Path, ContractReport],
+        remote: bool,
+        cache: dict[str, dict[str, Any] | str],
+    ) -> dict[str, Any]:
+        workflow_path = self.workflow_dir / f"{stem}{WORKFLOW_SUFFIX}"
+        contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+        report = reports.get(contract_path)
+        contract = report.contract if report is not None else None
+        errors = list(report.errors) if report is not None else []
+
+        if remote and contract is not None:
+            errors.extend(await self._remote_contract_errors(contract, cache))
+
+        hidden = (
+            sorted(name for name, item in contract.inputs.items() if not item.visible)
+            if contract is not None
+            else []
+        )
+        return {
+            "stem": stem,
+            "workflow_file": workflow_path.name,
+            "has_workflow": workflow_path.is_file(),
+            "contract_file": contract_path.name,
+            "has_contract": contract_path.is_file(),
+            "model_visible": contract.model_visible if contract is not None else False,
+            "tool_name": contract.name if contract is not None else None,
+            "description": contract.description if contract is not None else None,
+            "ok": not errors,
+            "errors": errors,
+            "input_count": len(contract.inputs) if contract is not None else 0,
+            "visible_input_count": (
+                sum(1 for item in contract.inputs.values() if item.visible)
+                if contract is not None
+                else 0
+            ),
+            "hidden_inputs": hidden,
+            "output_count": len(contract.outputs) if contract is not None else 0,
+        }
+
+    async def _remote_contract_errors(
+        self,
+        contract: ToolContract,
+        cache: dict[str, dict[str, Any] | str],
+    ) -> list[str]:
+        try:
+            graph = read_workflow(contract.workflow_path)
+        except ContractError:
+            return []
+        node_defs, failures = await self._node_definitions(
+            _class_types(graph, _contract_node_ids(contract)),
+            cache,
+        )
+        return remote_target_errors(contract, graph, node_defs, failures)
+
+    async def _attach_remote(
+        self,
+        nodes: list[dict[str, Any]],
+        graph: dict[str, Any],
+        contract: ToolContract | None,
+        errors: list[str],
+        *,
+        refresh: bool = False,
+    ) -> None:
+        class_types = {node["class_type"] for node in nodes if node["class_type"]}
+        node_defs, failures = await self._node_definitions(
+            class_types,
+            {},
+            refresh=refresh,
+        )
+        for node in nodes:
+            class_type = node["class_type"]
+            problem = failures.get(class_type)
+            definition = node_defs.get(class_type)
+            if problem is not None:
+                node["remote"] = {
+                    "output_node": False,
+                    "error": problem,
+                    "fields": {},
+                }
+                continue
+            if definition is None:
+                node["remote"] = {
+                    "output_node": False,
+                    "error": f"节点类型 {class_type} 不存在",
+                    "fields": {},
+                }
+                continue
+            node["remote"] = {
+                "output_node": definition.get("output_node") is True,
+                "error": None,
+                "fields": _remote_fields(definition),
+            }
+        if contract is not None:
+            errors.extend(remote_target_errors(contract, graph, node_defs, failures))
+
+    async def _node_definitions(
+        self,
+        class_types: set[str],
+        cache: dict[str, dict[str, Any] | str],
+        *,
+        refresh: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        if refresh:
+            for class_type in class_types:
+                self._node_def_cache.pop(class_type, None)
+
+        node_defs: dict[str, dict[str, Any]] = {}
+        failures: dict[str, str] = {}
+        missing: list[str] = []
+
+        for class_type in sorted(class_types):
+            if class_type in cache:
+                cached = cache[class_type]
+                if isinstance(cached, str):
+                    failures[class_type] = cached
+                else:
+                    node_defs[class_type] = cached
+                continue
+            if class_type in self._node_def_cache:
+                definition = self._node_def_cache[class_type]
+                cache[class_type] = definition
+                node_defs[class_type] = definition
+                continue
+            missing.append(class_type)
+
+        if missing:
+            results = await asyncio.gather(
+                *(self._fetch_node_definition(ct) for ct in missing)
+            )
+            for class_type, definition, error in results:
+                if error is not None or definition is None:
+                    reason = error or f"节点类型 {class_type} 无法核对"
+                    cache[class_type] = reason
+                    failures[class_type] = reason
+                    continue
+                self._node_def_cache[class_type] = definition
+                cache[class_type] = definition
+                node_defs[class_type] = definition
+
+        return node_defs, failures
+
+    async def _fetch_node_definition(
+        self,
+        class_type: str,
+    ) -> tuple[str, dict[str, Any] | None, str | None]:
+        try:
+            async with asyncio.timeout(self._object_info_timeout):
+                definition = await self._fetch_object_info(class_type)
+        except TimeoutError:
+            reason = f"读取节点定义超时（>{self._object_info_timeout:g}s）"
+            logger.warning(f"[ComfyUI] 读取节点定义失败 {class_type}: {reason}")
+            return class_type, None, reason
+        except ComfyError as exc:
+            logger.warning(f"[ComfyUI] 读取节点定义失败 {class_type}: {exc}")
+            return class_type, None, str(exc)
+        return class_type, definition, None
+
+    def _upload_conflict(
+        self,
+        contract_path: Path,
+        data: dict[str, Any],
+    ) -> str | None:
+        schema = load_contract_schema(self.plugin_dir)
+        try:
+            contract = load_contract(contract_path, schema)
+        except ContractError as exc:
+            return (
+                f"同名工具契约 {contract_path.name} 无法读取，请先修复或删除:\n{exc}"
+            )
+        problems = graph_target_errors(contract, data, contract_path.name)
+        if not problems:
+            return None
+        return "新工作流会导致已有契约失效:\n" + "\n".join(problems)
+
+    def _duplicate_name_errors(
+        self,
+        contract_path: Path,
+        contract: ToolContract,
+        schema: dict[str, Any],
+    ) -> list[str]:
+        others: list[str] = []
+        for path in discover_contracts(self.workflow_dir):
+            if path == contract_path:
+                continue
+            try:
+                other = load_contract(path, schema)
+            except ContractError:
+                continue
+            if other.name == contract.name:
+                others.append(path.name)
+        if not others:
+            return []
+        return [
+            f"{contract_path.name}: 工具名 {contract.name} 与 {', '.join(others)} 重复"
+        ]
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _restore_text(path: Path, previous: str | None) -> None:
+    if previous is None:
+        path.unlink(missing_ok=True)
+        return
+    path.write_text(previous, encoding="utf-8")
+
+
+def _contract_node_ids(contract: ToolContract) -> list[str]:
+    node_ids = [parameter.node for parameter in contract.inputs.values()]
+    node_ids.extend(output.node for output in contract.outputs.values())
+    return node_ids
+
+
+def _class_types(graph: dict[str, Any], node_ids: list[str]) -> set[str]:
+    found: set[str] = set()
+    for node_id in node_ids:
+        node = graph.get(node_id)
+        if isinstance(node, dict) and isinstance(node.get("class_type"), str):
+            found.add(node["class_type"])
+    return found
+
+
+def _nodes(graph: dict[str, Any]) -> list[dict[str, Any]]:
+    nodes: list[dict[str, Any]] = []
+    for node_id in sorted(graph, key=_node_sort_key):
+        node = graph[node_id]
+        if not isinstance(node, dict):
+            continue
+        class_type = str(node.get("class_type", ""))
+        nodes.append(
+            {
+                "id": node_id,
+                "class_type": class_type,
+                "title": _node_title(node, class_type),
+                "fields": _node_fields(node.get("inputs")),
+            }
+        )
+    return nodes
+
+
+def _node_sort_key(node_id: str) -> tuple[int, int, str]:
+    return (0, int(node_id), "") if node_id.isdigit() else (1, 0, node_id)
+
+
+def _node_title(node: dict[str, Any], class_type: str) -> str:
+    meta = node.get("_meta")
+    if isinstance(meta, dict) and isinstance(meta.get("title"), str):
+        return meta["title"]
+    return class_type
+
+
+def _node_fields(inputs: Any) -> list[dict[str, Any]]:
+    if not isinstance(inputs, dict):
+        return []
+    fields: list[dict[str, Any]] = []
+    for name, value in inputs.items():
+        link = is_link_value(value)
+        fields.append(
+            {
+                "name": str(name),
+                "is_link": link,
+                "value": None if link else value,
+                "link": value if link else None,
+            }
+        )
+    return fields
+
+
+def _remote_fields(definition: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    fields: dict[str, dict[str, Any]] = {}
+    declared = definition.get("input")
+    if not isinstance(declared, dict):
+        return fields
+    for section in ("required", "optional"):
+        specs = declared.get(section)
+        if not isinstance(specs, dict):
+            continue
+        for name, spec in specs.items():
+            fields[str(name)] = _remote_field(spec, section == "required")
+    return fields
+
+
+def _remote_field(spec: Any, required: bool) -> dict[str, Any]:
+    suggested: str | None = None
+    options: dict[str, Any] = {}
+    enum: list[Any] | None = None
+    if isinstance(spec, list) and spec:
+        head = spec[0]
+        if isinstance(head, str):
+            suggested = head
+        elif isinstance(head, list):
+            suggested = "COMBO"
+            enum = head
+        if len(spec) > 1 and isinstance(spec[1], dict):
+            options = spec[1]
+    if enum is None and isinstance(options.get("options"), list):
+        enum = options["options"]
+    return {
+        "suggested_type": suggested,
+        "required": required,
+        "enum": enum,
+        "minimum": options.get("min"),
+        "maximum": options.get("max"),
+    }

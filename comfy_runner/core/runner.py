@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -23,14 +22,12 @@ from ..infra.comfy import (
     ExecutionTimeout,
     ExecutionUnknown,
 )
-from ..infra.config import cleanup_temp_artifact, resolve_temp_path
 from ..infra.media import (
     Attachments,
     MediaError,
     MediaPayload,
-    TaskReferenceResolver,
+    TempArtifactStore,
     artifact_components,
-    parse_task_reference,
     resolve_reference,
     send_chain,
     send_text,
@@ -43,10 +40,7 @@ from ..infra.sqlite import (
 )
 from .workflows import (
     ContractError,
-    ExecutionResult,
-    FileArtifact,
     ParameterMapping,
-    TextArtifact,
     ToolContract,
     apply_arguments,
     contract_view,
@@ -58,7 +52,44 @@ from .workflows import (
 )
 
 TASK_ACTIONS = ("status", "wait", "download", "deliver", "cancel")
+TASK_PREFIX = "task:"
 WAIT_ABORT_SLICE_SECONDS = 0.25
+
+
+def parse_task_reference(value: str) -> tuple[str, int | None] | None:
+    """解析形如 ``task:<任务ID>`` 或 ``task:<任务ID>:<序号>`` 的产物引用。
+
+    Args:
+        value: 参数值字符串。
+
+    Returns:
+        ``(任务 ID, 从 1 开始的产物序号或 None)``；不是任务引用时返回 None。
+
+    Raises:
+        MediaError: 前缀命中但任务 ID 或产物序号格式非法。
+    """
+    text = value.strip()
+    if text == "task":
+        raise MediaError(
+            "无法解析的任务引用 'task'：应写成 task:<任务ID> 或 task:<任务ID>:序号"
+        )
+    if not text.startswith(TASK_PREFIX):
+        return None
+    rest = text[len(TASK_PREFIX) :].strip()
+    if not rest:
+        raise MediaError("无法解析的任务引用：缺少任务 ID，应写成 task:<任务ID>")
+    if ":" in rest:
+        task_id, tail = rest.rsplit(":", 1)
+        task_id = task_id.strip()
+        tail = tail.strip()
+        if not task_id:
+            raise MediaError(f"无法解析的任务引用 {value!r}：缺少任务 ID")
+        if not tail.isdigit() or int(tail) < 1:
+            raise MediaError(
+                f"无法解析的任务产物序号 {tail!r}：应写成 task:<任务ID>:1"
+            )
+        return task_id, int(tail)
+    return rest, None
 
 class BackgroundJobs:
     """持有本插件启动的后台任务。"""
@@ -168,108 +199,6 @@ class ConcurrencyGate:
         self._active -= 1
 
 
-class WorkflowExecutor:
-    """按契约提交并等待一次工作流执行。"""
-
-    def __init__(self, client: ComfyClient) -> None:
-        """记录 ComfyUI 客户端。
-
-        Args:
-            client: 提交与查询使用的客户端。
-        """
-        self.client = client
-
-    async def submit(
-        self,
-        contract: ToolContract,
-        arguments: dict[str, Any],
-        attachments: Attachments,
-        task_resolver: TaskReferenceResolver | None = None,
-        pre_uploaded: dict[str, str] | None = None,
-    ) -> str:
-        """校验映射、上传附件并提交一次执行。
-
-        Args:
-            contract: 工具契约。
-            arguments: 本次调用显式提供的参数。
-            attachments: 本次消息里的附件，供文件类参数引用。
-            task_resolver: 可选的上游任务产物解析回调。
-            pre_uploaded: 已经在前置阶段上传完成的文件名映射。
-
-        Returns:
-            ComfyUI 分配的任务 ID。
-
-        Raises:
-            ContractError: 工作流文件里契约声明的映射已不成立。
-            MediaError: 文件类参数的引用无法解析。
-            ComfyError: 附件上传失败、提交失败或提交结果未知。
-        """
-        graph = read_workflow(contract.workflow_path)
-        problems = input_target_errors(contract, graph, contract.path.name)
-        if problems:
-            raise ContractError("\n".join(problems))
-
-        uploaded_map = pre_uploaded or {}
-        values = dict(arguments)
-        now = datetime.now()
-        for name, parameter in contract.inputs.items():
-            if parameter.value_template is not None:
-                values[name] = expand_value_template(parameter.value_template, now)
-                continue
-            if not parameter.is_reference or name not in arguments:
-                continue
-            if name in uploaded_map:
-                values[name] = uploaded_map[name]
-                continue
-            payload = await resolve_reference(
-                arguments[name],
-                parameter.type,
-                attachments,
-                task_resolver=task_resolver,
-            )
-            values[name] = await self.client.upload(
-                payload.filename,
-                payload.content,
-            )
-            logger.info(
-                f"[ComfyUI] 已上传附件 {payload.filename} "
-                f"到参数 {name} ({parameter.type})"
-            )
-
-        apply_arguments(contract, graph, values)
-        logger.info(f"[ComfyUI] 提交工作流 {contract.name}")
-
-        prompt_id = await self.client.submit(graph)
-        logger.info(f"[ComfyUI] 已接受 {contract.name} | prompt_id: {prompt_id}")
-        return prompt_id
-
-    async def collect(
-        self,
-        contract: ToolContract,
-        prompt_id: str,
-        abort_check: Callable[[], str | None] | None = None,
-    ) -> ExecutionResult:
-        """等待同一个任务完成并提取声明的正式产物元数据。
-
-        Args:
-            contract: 工具契约。
-            prompt_id: 已经提交的任务 ID。
-            abort_check: 可选的中断检测回调。
-
-        Returns:
-            任务 ID 与全部正式产物元数据。
-
-        Raises:
-            ComfyError: 执行失败、等待超时、被中断或状态未知。
-        """
-        entry = await self.client.wait(prompt_id, abort_check=abort_check)
-        result = extract_execution_result(contract, prompt_id, entry)
-        logger.info(
-            f"[ComfyUI] 执行完成 {contract.name} | prompt_id: {prompt_id} | "
-            f"产物: {len(result.artifacts)} 个"
-        )
-        return result
-
 class WorkflowRejected(RuntimeError):
     """入口拒绝本次调用，消息面向用户。"""
 
@@ -290,63 +219,101 @@ class WorkflowRunner:
     def __init__(
         self,
         access: AccessController,
-        executor: WorkflowExecutor,
-        gate: ConcurrencyGate,
-        jobs: BackgroundJobs,
-        catalog: dict[str, ToolContract],
-        temp_dir: Path,
+        client: ComfyClient,
+        max_concurrency: int,
+        contracts: Sequence[ToolContract],
+        artifacts: TempArtifactStore,
         tasks: TaskStore,
-        all_contracts: dict[str, ToolContract] | None = None,
     ) -> None:
-        """记录入口需要的依赖。
+        """记录入口需要的依赖并初始化并发名额、后台任务与契约集合。
 
         Args:
             access: 访问控制器。
-            executor: 工作流执行器。
-            gate: 入口并发名额。
-            jobs: 后台交付任务。
-            catalog: 对模型可见的工作流契约映射。
-            temp_dir: 产物临时目录。
+            client: ComfyUI HTTP 客户端。
+            max_concurrency: 并发执行上限。
+            contracts: 全部可用工作流契约。
+            artifacts: 临时产物存储。
             tasks: 持久化任务账本。
-            all_contracts: 全部可用工作流契约映射。
         """
         self.access = access
-        self.executor = executor
-        self.gate = gate
-        self.jobs = jobs
-        self.catalog = catalog
-        self.temp_dir = temp_dir
+        self.client = client
+        self._gate = ConcurrencyGate(max_concurrency)
+        self._jobs = BackgroundJobs()
+        self.artifacts = artifacts
         self.tasks = tasks
-        self.all_contracts = (
-            all_contracts if all_contracts is not None else dict(catalog)
-        )
+        self._contracts: dict[str, ToolContract] = {
+            contract.name: contract for contract in contracts
+        }
         self._active_jobs: dict[str, _ActiveJob] = {}
+
+    @property
+    def contracts(self) -> tuple[ToolContract, ...]:
+        """当前全部可用工作流契约。"""
+        return tuple(self._contracts.values())
+
+    @property
+    def model_contracts(self) -> tuple[ToolContract, ...]:
+        """当前对模型可见的工作流契约。"""
+        return tuple(
+            contract for contract in self._contracts.values() if contract.model_visible
+        )
 
     @property
     def has_workflows(self) -> bool:
         """是否有对模型可见的工作流。"""
-        return bool(self.catalog)
+        return any(contract.model_visible for contract in self._contracts.values())
 
-    async def list_workflows(self, event: AstrMessageEvent) -> str:
+    @property
+    def concurrency_limit(self) -> int:
+        """入口并发上限。"""
+        return self._gate.limit
+
+    def reload_contracts(self, contracts: Sequence[ToolContract]) -> tuple[str, ...]:
+        """在内存中整体替换当前可用工具契约。
+
+        Args:
+            contracts: 新加载并通过校验的全部工具契约。
+
+        Returns:
+            刷新后的全部工作流名称。
+        """
+        self._contracts = {contract.name: contract for contract in contracts}
+        return tuple(self._contracts)
+
+    async def wait_idle(self) -> None:
+        """等待当前全部后台任务结束。"""
+        tasks = self._jobs.tasks
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        """取消全部后台任务并清空临时产物目录。"""
+        await self._jobs.cancel_all()
+        self.artifacts.clear()
+
+    async def list_workflows(self, event: AstrMessageEvent) -> list[dict[str, str]]:
         """列出对模型可见的工作流。
 
         Args:
             event: 触发本次调用的消息事件。
 
         Returns:
-            含名称与说明的 JSON 文本。
+            含名称与说明的工作流清单。
 
         Raises:
             WorkflowRejected: 准入未通过。
         """
         self.admit(event)
-        items = [
+        return [
             {"name": contract.name, "description": contract.description}
-            for _, contract in sorted(self.catalog.items())
+            for contract in sorted(self.model_contracts, key=lambda item: item.name)
         ]
-        return json.dumps(items, ensure_ascii=False, indent=2)
 
-    async def inspect_workflow(self, event: AstrMessageEvent, workflow: str) -> str:
+    async def inspect_workflow(
+        self,
+        event: AstrMessageEvent,
+        workflow: str,
+    ) -> dict[str, Any]:
         """返回一个工作流对模型公开的契约。
 
         Args:
@@ -354,7 +321,7 @@ class WorkflowRunner:
             workflow: 工作流名称。
 
         Returns:
-            契约视图的 JSON 文本。
+            契约视图字典。
 
         Raises:
             WorkflowRejected: 准入未通过。
@@ -366,11 +333,7 @@ class WorkflowRunner:
         problems = input_target_errors(contract, graph, contract.path.name)
         if problems:
             raise ContractError("\n".join(problems))
-        return json.dumps(
-            contract_view(contract, graph),
-            ensure_ascii=False,
-            indent=2,
-        )
+        return contract_view(contract, graph)
 
     async def execute_workflow(
         self,
@@ -445,9 +408,9 @@ class WorkflowRunner:
 
         pending_upstreams = await self._validate_task_dependencies(contract, values)
 
-        if not self.gate.try_acquire():
+        if not self._gate.try_acquire():
             logger.warning(f"[ComfyUI] {contract.name} 并发已满，拒绝本次调用")
-            raise WorkflowRejected(f"⚠️ 并发已满（上限 {self.gate.limit}），请稍后重试")
+            raise WorkflowRejected(f"⚠️ 并发已满（上限 {self._gate.limit}），请稍后重试")
 
         sender_key = scoped_id(event, str(event.get_sender_id()))
         origin = getattr(event, "unified_msg_origin", "") or ""
@@ -484,40 +447,39 @@ class WorkflowRunner:
                     event,
                     deliver,
                 )
-            prompt_id = await self.executor.submit(
+            prompt_id = await self._submit_graph(
                 contract,
                 values,
                 attachments,
-                task_resolver=self._resolve_task_reference,
+                graph=graph,
             )
+            self.tasks.create_task(
+                prompt_id=prompt_id,
+                workflow=contract.name,
+                sender_id=sender_key,
+                origin=origin,
+                arguments=values,
+                status="queued",
+                deliver_requested=deliver,
+                delivery_status="pending" if deliver else "skipped",
+            )
+            job = _ActiveJob(
+                task_id=prompt_id,
+                contract=contract,
+                task=None,
+                done_event=asyncio.Event(),
+                prompt_id=prompt_id,
+            )
+            self._active_jobs[prompt_id] = job
+            task = self._jobs.start(
+                self._deliver_existing(contract, prompt_id, event, deliver, job),
+                f"{contract.name}:{prompt_id}",
+            )
+            job.task = task
+            task.add_done_callback(self._release_slot)
         except BaseException:
-            self.gate.release()
+            self._gate.release()
             raise
-
-        self.tasks.create_task(
-            prompt_id=prompt_id,
-            workflow=contract.name,
-            sender_id=sender_key,
-            origin=origin,
-            arguments=values,
-            status="queued",
-            deliver_requested=deliver,
-            delivery_status="pending" if deliver else "skipped",
-        )
-        job = _ActiveJob(
-            task_id=prompt_id,
-            contract=contract,
-            task=None,
-            done_event=asyncio.Event(),
-            prompt_id=prompt_id,
-        )
-        self._active_jobs[prompt_id] = job
-        task = self.jobs.start(
-            self._deliver_existing(contract, prompt_id, event, deliver, job),
-            f"{contract.name}:{prompt_id}",
-        )
-        job.task = task
-        task.add_done_callback(self._release_slot)
         logger.info(
             f"[ComfyUI] 已排队后台交付 {contract.name} | prompt_id: {prompt_id}"
         )
@@ -537,7 +499,7 @@ class WorkflowRunner:
         action: str,
         prompt_id: str | None = None,
         index: int | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         """执行任务账本查询、等待、下载、补发与取消。
 
         Args:
@@ -547,7 +509,7 @@ class WorkflowRunner:
             index: 可选的产物序号（从 1 开始）。
 
         Returns:
-            操作结果文本或 JSON。
+            结构化操作结果字典。
 
         Raises:
             WorkflowRejected: 准入或取消权限未通过。
@@ -576,35 +538,31 @@ class WorkflowRunner:
             return await self._action_download(ids[0], index)
         return await self._action_deliver(event, ids[0], index)
 
-    async def cancel_task_by_command(
+    async def cancel_tasks(
         self,
         event: AstrMessageEvent,
         raw_ids: str,
-    ) -> str:
-        """处理 /comfy cancel <任务ID> 命令入口。
+        *,
+        allow_space: bool = False,
+    ) -> list[dict[str, Any]]:
+        """校验准入与权限后取消一个或多个任务。
 
         Args:
-            event: 触发命令的消息事件。
-            raw_ids: 命令参数里的任务 ID 字符串。
+            event: 触发调用的消息事件。
+            raw_ids: 逗号或空白分隔的任务 ID 字符串。
+            allow_space: 是否允许使用空白分隔多个任务 ID。
 
         Returns:
-            面向用户的状态文本。
+            各任务的取消结果列表。
+
+        Raises:
+            WorkflowRejected: 准入或取消权限未通过。
+            ContractError: 任务 ID 缺失或不存在。
+            ComfyError: 与 ComfyUI 交互失败。
         """
-        try:
-            self.admit(event)
-            ids = _parse_prompt_ids(raw_ids.replace(" ", ","), allow_space=True)
-            results = await self._cancel_ids(event, ids)
-        except WorkflowRejected as exc:
-            return str(exc)
-        except (ContractError, ComfyError) as exc:
-            return f"❌ {exc}"
-        lines = ["✅ 任务取消结果："]
-        for item in results:
-            if item["cancelled"]:
-                lines.append(f"- {item['prompt_id']}: 已取消")
-            else:
-                lines.append(f"- {item['prompt_id']}: {item['detail']}")
-        return "\n".join(lines)
+        self.admit(event)
+        ids = _parse_prompt_ids(raw_ids, allow_space=allow_space)
+        return await self._cancel_ids(event, ids)
 
     def admit(self, event: AstrMessageEvent) -> None:
         """只放行白名单群与未被全局锁定的会话。
@@ -655,17 +613,16 @@ class WorkflowRunner:
 
     def _contract(self, name: str) -> ToolContract:
         """按名称取出一个对模型可见的契约。"""
-        contract = self.catalog.get(name)
-        if contract is None:
-            available = ", ".join(sorted(self.catalog)) or "无"
+        contract = self._contracts.get(name)
+        if contract is None or not contract.model_visible:
+            available = (
+                ", ".join(sorted(item.name for item in self.model_contracts)) or "无"
+            )
             raise ContractError(f"未知的工作流: {name}，可用: {available}")
         return contract
 
     def _contract_for_task(self, workflow_name: str) -> ToolContract:
-        contract = (
-            self.all_contracts.get(workflow_name)
-            or self.catalog.get(workflow_name)
-        )
+        contract = self._contracts.get(workflow_name)
         if contract is None:
             raise ContractError(f"找不到工作流契约: {workflow_name}")
         return contract
@@ -739,11 +696,67 @@ class WorkflowRunner:
                 parameter.type,
                 attachments,
             )
-            uploaded[name] = await self.executor.client.upload(
+            uploaded[name] = await self.client.upload(
                 payload.filename,
                 payload.content,
             )
         return uploaded
+
+    async def _submit_graph(
+        self,
+        contract: ToolContract,
+        arguments: dict[str, Any],
+        attachments: Attachments,
+        graph: dict[str, Any] | None = None,
+        pre_uploaded: dict[str, str] | None = None,
+    ) -> str:
+        if graph is None:
+            graph = read_workflow(contract.workflow_path)
+            problems = input_target_errors(contract, graph, contract.path.name)
+            if problems:
+                raise ContractError("\n".join(problems))
+
+        uploaded_map = pre_uploaded or {}
+        values = dict(arguments)
+        now = datetime.now()
+        for name, parameter in contract.inputs.items():
+            if parameter.value_template is not None:
+                values[name] = expand_value_template(parameter.value_template, now)
+                continue
+            if not parameter.is_reference or name not in arguments:
+                continue
+            if name in uploaded_map:
+                values[name] = uploaded_map[name]
+                continue
+            raw = str(arguments[name])
+            task_ref = parse_task_reference(raw)
+            if task_ref is not None:
+                payload = await self._resolve_task_reference(
+                    task_ref[0],
+                    task_ref[1],
+                    parameter.type,
+                )
+            else:
+                payload = await resolve_reference(
+                    raw,
+                    parameter.type,
+                    attachments,
+                )
+            values[name] = await self.client.upload(
+                payload.filename,
+                payload.content,
+            )
+            logger.info(
+                f"[ComfyUI] 已上传附件 {payload.filename} "
+                f"到参数 {name} ({parameter.type})"
+            )
+
+        apply_arguments(contract, graph, values)
+        logger.info(f"[ComfyUI] 提交工作流 {contract.name}")
+
+        prompt_id = await self.client.submit(graph)
+        logger.info(f"[ComfyUI] 已接受 {contract.name} | prompt_id: {prompt_id}")
+        return prompt_id
 
     def _start_dependency_job(
         self,
@@ -764,7 +777,7 @@ class WorkflowRunner:
             depends_on=tuple(pending_upstreams),
         )
         self._active_jobs[temp_id] = job
-        task = self.jobs.start(
+        task = self._jobs.start(
             self._run_with_dependencies(
                 temp_id,
                 contract,
@@ -823,11 +836,10 @@ class WorkflowRunner:
                     )
                     return
 
-            prompt_id = await self.executor.submit(
+            prompt_id = await self._submit_graph(
                 contract,
                 values,
                 attachments,
-                task_resolver=self._resolve_task_reference,
                 pre_uploaded=pre_uploaded,
             )
             self.tasks.bind_prompt_id(temp_id, prompt_id)
@@ -879,7 +891,7 @@ class WorkflowRunner:
                 return False
             if refreshed.status == "succeeded":
                 return True
-            await asyncio.sleep(self.executor.client.poll_interval)
+            await asyncio.sleep(self.client.poll_interval)
 
     async def _deliver_existing(
         self,
@@ -907,7 +919,12 @@ class WorkflowRunner:
         deliver: bool,
     ) -> None:
         try:
-            result = await self.executor.collect(contract, prompt_id)
+            entry = await self.client.wait(prompt_id)
+            stored = extract_execution_result(contract, entry)
+            logger.info(
+                f"[ComfyUI] 执行完成 {contract.name} | prompt_id: {prompt_id} | "
+                f"产物: {len(stored)} 个"
+            )
         except ExecutionTimeout as exc:
             logger.warning(f"[ComfyUI] {contract.name} 等待超时 | {prompt_id}")
             self.tasks.update_status(prompt_id, "unknown", str(exc))
@@ -944,7 +961,6 @@ class WorkflowRunner:
             )
             return
 
-        stored = _to_stored_artifacts(result)
         self.tasks.record_success(
             prompt_id,
             stored,
@@ -980,14 +996,7 @@ class WorkflowRunner:
             if artifact.ref is None:
                 await send_text(event, artifact.text or "")
                 continue
-            path = resolve_temp_path(
-                self.temp_dir,
-                artifact.ref.subfolder,
-                artifact.ref.filename,
-            )
-            if not path.is_file():
-                content = await self.executor.client.download(artifact.ref)
-                await asyncio.to_thread(path.write_bytes, content)
+            path = await self.artifacts.ensure_file(artifact.ref)
             filename = Path(artifact.ref.filename).name
             await send_chain(
                 event,
@@ -999,10 +1008,8 @@ class WorkflowRunner:
                 for item in (latest.artifacts if latest else ())
             )
             if not keep:
-                await asyncio.to_thread(cleanup_temp_artifact, self.temp_dir, path)
-        logger.info(
-            f"[ComfyUI] 已发送 {len(artifacts)} 个产物到当前会话"
-        )
+                await self.artifacts.remove(path)
+        logger.info(f"[ComfyUI] 已发送 {len(artifacts)} 个产物到当前会话")
 
     async def _resolve_task_reference(
         self,
@@ -1019,27 +1026,21 @@ class WorkflowRunner:
             )
         artifact = _pick_task_artifact(record, artifact_index, expected_type)
         assert artifact.ref is not None
-        temp_path = resolve_temp_path(
-            self.temp_dir,
-            artifact.ref.subfolder,
-            artifact.ref.filename,
-        )
-        if temp_path.is_file():
-            content = await asyncio.to_thread(temp_path.read_bytes)
-        else:
-            content = await self.executor.client.download(artifact.ref)
-            await asyncio.to_thread(cleanup_temp_artifact, self.temp_dir, temp_path)
+        content = await self.artifacts.read_bytes(artifact.ref)
         suffix = Path(artifact.ref.filename).suffix
         if not suffix:
             raise MediaError(f"产物 {artifact.ref.filename} 缺少文件扩展名")
         return MediaPayload(content=content, suffix=suffix)
 
-    async def _action_status(self, prompt_id: str | None) -> str:
-        concurrency = {
-            "active": self.gate.active,
-            "limit": self.gate.limit,
-            "available": max(0, self.gate.limit - self.gate.active),
+    def _concurrency_view(self) -> dict[str, int]:
+        return {
+            "active": self._gate.active,
+            "limit": self._gate.limit,
+            "available": max(0, self._gate.limit - self._gate.active),
         }
+
+    async def _action_status(self, prompt_id: str | None) -> dict[str, Any]:
+        concurrency = self._concurrency_view()
         if not prompt_id or not prompt_id.strip():
             records = self.tasks.list_recent(limit=20)
             synced: list[dict[str, Any]] = []
@@ -1047,11 +1048,7 @@ class WorkflowRunner:
                 latest = await self._sync_task(record.prompt_id)
                 if latest is not None:
                     synced.append(_task_view(latest))
-            return json.dumps(
-                {"concurrency": concurrency, "tasks": synced},
-                ensure_ascii=False,
-                indent=2,
-            )
+            return {"concurrency": concurrency, "tasks": synced}
         ids = _parse_prompt_ids(prompt_id)
         tasks_view: list[dict[str, Any]] = []
         for pid in ids:
@@ -1064,13 +1061,20 @@ class WorkflowRunner:
             payload["task"] = tasks_view[0]
         else:
             payload["tasks"] = tasks_view
-        return json.dumps(payload, ensure_ascii=False, indent=2)
+        return payload
+
+    def _task_snapshots(self, ids: list[str]) -> list[dict[str, Any]]:
+        return [
+            _task_view(item)
+            for pid in ids
+            if (item := self.tasks.get(pid)) is not None
+        ]
 
     async def _action_wait(
         self,
         event: AstrMessageEvent,
         ids: list[str],
-    ) -> str:
+    ) -> dict[str, Any]:
         resolved: list[str] = []
         for pid in ids:
             record = self.tasks.get(pid)
@@ -1079,8 +1083,8 @@ class WorkflowRunner:
             resolved.append(record.prompt_id)
 
         deadlines: dict[str, tuple[bool, float]] = {}
-        timeout = self.executor.client.timeout
-        poll_interval = self.executor.client.poll_interval
+        timeout = self.client.timeout
+        poll_interval = self.client.poll_interval
         now = time.monotonic()
         for pid in resolved:
             deadlines[pid] = (False, now + timeout)
@@ -1088,16 +1092,11 @@ class WorkflowRunner:
         while True:
             reason = _follow_up_abort_reason(event)
             if reason:
-                snapshots = [
-                    _task_view(item)
-                    for pid in resolved
-                    if (item := self.tasks.get(pid)) is not None
-                ]
-                return json.dumps(
-                    {"interrupted": True, "reason": reason, "tasks": snapshots},
-                    ensure_ascii=False,
-                    indent=2,
-                )
+                return {
+                    "interrupted": True,
+                    "reason": reason,
+                    "tasks": self._task_snapshots(resolved),
+                }
 
             all_done = True
             for pid in resolved:
@@ -1113,7 +1112,7 @@ class WorkflowRunner:
                     continue
                 running_started, deadline = deadlines[pid]
                 if not running_started:
-                    _, pending_ids = await self.executor.client.queue_state()
+                    _, pending_ids = await self.client.queue_state()
                     if current.prompt_id in pending_ids:
                         deadlines[pid] = (False, time.monotonic() + timeout)
                     else:
@@ -1127,35 +1126,24 @@ class WorkflowRunner:
                     )
 
             if all_done:
-                snapshots = [
-                    _task_view(item)
-                    for pid in resolved
-                    if (item := self.tasks.get(pid)) is not None
-                ]
-                return json.dumps(
-                    {"interrupted": False, "tasks": snapshots},
-                    ensure_ascii=False,
-                    indent=2,
-                )
+                return {
+                    "interrupted": False,
+                    "tasks": self._task_snapshots(resolved),
+                }
 
             interrupted = await _sleep_wait_slice(poll_interval, event)
             if interrupted:
-                snapshots = [
-                    _task_view(item)
-                    for pid in resolved
-                    if (item := self.tasks.get(pid)) is not None
-                ]
-                return json.dumps(
-                    {
-                        "interrupted": True,
-                        "reason": interrupted,
-                        "tasks": snapshots,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+                return {
+                    "interrupted": True,
+                    "reason": interrupted,
+                    "tasks": self._task_snapshots(resolved),
+                }
 
-    async def _action_download(self, prompt_id: str, index: int | None) -> str:
+    async def _action_download(
+        self,
+        prompt_id: str,
+        index: int | None,
+    ) -> dict[str, Any]:
         record = await self._get_or_sync_task(prompt_id)
         if record is None:
             raise ContractError(f"找不到任务: {prompt_id}")
@@ -1176,14 +1164,7 @@ class WorkflowRunner:
                     }
                 )
                 continue
-            path = resolve_temp_path(
-                self.temp_dir,
-                artifact.ref.subfolder,
-                artifact.ref.filename,
-            )
-            if not path.is_file():
-                content = await self.executor.client.download(artifact.ref)
-                await asyncio.to_thread(path.write_bytes, content)
+            path = await self.artifacts.ensure_file(artifact.ref)
             self.tasks.mark_downloaded(record.prompt_id, artifact.index)
             items.append(
                 {
@@ -1195,18 +1176,14 @@ class WorkflowRunner:
                     "path": str(path),
                 }
             )
-        return json.dumps(
-            {"prompt_id": record.prompt_id, "artifacts": items},
-            ensure_ascii=False,
-            indent=2,
-        )
+        return {"prompt_id": record.prompt_id, "artifacts": items}
 
     async def _action_deliver(
         self,
         event: AstrMessageEvent,
         prompt_id: str,
         index: int | None,
-    ) -> str:
+    ) -> dict[str, Any]:
         record = await self._get_or_sync_task(prompt_id)
         if record is None:
             raise ContractError(f"找不到任务: {prompt_id}")
@@ -1221,32 +1198,19 @@ class WorkflowRunner:
             self.tasks.update_delivery(record.prompt_id, "failed", str(exc))
             raise ComfyError(f"发送产物失败: {exc}") from exc
         self.tasks.update_delivery(record.prompt_id, "delivered")
-        return json.dumps(
-            {
-                "prompt_id": record.prompt_id,
-                "delivered": len(selected),
-                "delivery_status": "delivered",
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+        return {
+            "prompt_id": record.prompt_id,
+            "delivered": len(selected),
+            "delivery_status": "delivered",
+        }
 
     async def _action_cancel(
         self,
         event: AstrMessageEvent,
         ids: list[str],
-    ) -> str:
+    ) -> dict[str, Any]:
         results = await self._cancel_ids(event, ids)
-        concurrency = {
-            "active": self.gate.active,
-            "limit": self.gate.limit,
-            "available": max(0, self.gate.limit - self.gate.active),
-        }
-        return json.dumps(
-            {"results": results, "concurrency": concurrency},
-            ensure_ascii=False,
-            indent=2,
-        )
+        return {"results": results, "concurrency": self._concurrency_view()}
 
     async def _cancel_ids(
         self,
@@ -1293,7 +1257,7 @@ class WorkflowRunner:
 
         queue_action = "waiting_dependency"
         if record.status != "waiting_dependency":
-            queue_action = await self.executor.client.cancel(record.prompt_id)
+            queue_action = await self.client.cancel(record.prompt_id)
         self.tasks.update_status(record.prompt_id, "cancelled", "任务已取消")
 
         job = self._active_jobs.get(record.prompt_id)
@@ -1328,11 +1292,11 @@ class WorkflowRunner:
         if record.status not in ("queued", "running", "unknown"):
             return record
 
-        entry = await self.executor.client.history(record.prompt_id)
+        entry = await self.client.history(record.prompt_id)
         if entry is not None:
             contract = self._contract_for_task(record.workflow)
             try:
-                result = extract_execution_result(contract, record.prompt_id, entry)
+                stored = extract_execution_result(contract, entry)
             except ExecutionUnknown as exc:
                 self.tasks.update_status(record.prompt_id, "unknown", str(exc))
             except ComfyError as exc:
@@ -1345,13 +1309,13 @@ class WorkflowRunner:
                 )
                 self.tasks.record_success(
                     record.prompt_id,
-                    _to_stored_artifacts(result),
+                    stored,
                     delivery_status,
                 )
             return self.tasks.get(record.prompt_id)
 
         if record.status in ("queued", "running"):
-            running_ids, pending_ids = await self.executor.client.queue_state()
+            running_ids, pending_ids = await self.client.queue_state()
             if record.prompt_id in running_ids and record.status != "running":
                 self.tasks.update_status(record.prompt_id, "running")
             elif record.prompt_id in pending_ids and record.status != "queued":
@@ -1359,7 +1323,7 @@ class WorkflowRunner:
         return self.tasks.get(record.prompt_id)
 
     def _release_slot(self, task: asyncio.Task[None]) -> None:
-        self.gate.release()
+        self._gate.release()
 
     def _unregister_job(self, job: _ActiveJob) -> None:
         self._active_jobs.pop(job.task_id, None)
@@ -1384,31 +1348,6 @@ def _parse_prompt_ids(
     if not items:
         raise ContractError("参数 prompt_id 不能为空")
     return items
-
-
-def _to_stored_artifacts(result: ExecutionResult) -> tuple[StoredArtifact, ...]:
-    items: list[StoredArtifact] = []
-    for idx, artifact in enumerate(result.artifacts, start=1):
-        if isinstance(artifact, TextArtifact):
-            items.append(
-                StoredArtifact(
-                    index=idx,
-                    output=artifact.output,
-                    type="text",
-                    text=artifact.text,
-                )
-            )
-            continue
-        assert isinstance(artifact, FileArtifact)
-        items.append(
-            StoredArtifact(
-                index=idx,
-                output=artifact.output,
-                type=artifact.type,
-                ref=artifact.ref,
-            )
-        )
-    return tuple(items)
 
 
 def _select_artifacts(

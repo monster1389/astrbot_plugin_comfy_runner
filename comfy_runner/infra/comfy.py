@@ -7,7 +7,6 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -16,7 +15,6 @@ import aiohttp
 
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_POLL_INTERVAL = 1.0
-ABORT_SLICE_SECONDS = 0.25
 
 
 class ComfyError(RuntimeError):
@@ -37,14 +35,6 @@ class ExecutionFailed(ComfyError):
 
 class ExecutionTimeout(ComfyError):
     """在超时上限内没有等到执行结果。"""
-
-
-class WaitInterrupted(ComfyError):
-    """等待执行完成时被外部条件中断。"""
-
-
-class OutputError(ComfyError):
-    """执行完成但声明的正式产物不完整。"""
 
 
 class DownloadError(ComfyError):
@@ -311,35 +301,24 @@ class ComfyClient:
             raise ComfyError(f"任务 {prompt_id} 的结果结构不符")
         return entry
 
-    async def wait(
-        self,
-        prompt_id: str,
-        abort_check: Callable[[], str | None] | None = None,
-    ) -> dict[str, Any]:
+    async def wait(self, prompt_id: str) -> dict[str, Any]:
         """轮询同一个任务直到出现结果。
 
         在任务处于 ComfyUI 排队期时不消耗执行超时；超过实际执行超时上限后抛错。
 
         Args:
             prompt_id: 任务 ID。
-            abort_check: 可选的中断检测回调，返回非空原因时立即抛出
-                ``WaitInterrupted``。
 
         Returns:
             任务结果。
 
         Raises:
-            WaitInterrupted: 被 ``abort_check`` 中断。
             ExecutionTimeout: 超过执行超时仍未出现结果。
             ExecutionUnknown: 查询失败，无法确认执行状态。
         """
         running_started = False
         deadline = time.monotonic() + self.timeout
         while True:
-            if abort_check is not None:
-                reason = abort_check()
-                if reason:
-                    raise WaitInterrupted(reason)
             try:
                 entry = await self.history(prompt_id)
             except ComfyError as exc:
@@ -357,7 +336,7 @@ class ComfyClient:
                     running_started = True
             if running_started and time.monotonic() >= deadline:
                 raise ExecutionTimeout(f"生成超时（{self.timeout:g} 秒）")
-            await _sleep_with_abort(self.poll_interval, abort_check)
+            await asyncio.sleep(self.poll_interval)
 
     async def download(self, ref: ArtifactRef) -> bytes:
         """下载一个正式产物。
@@ -465,23 +444,6 @@ def _queue_ids(items: Any) -> set[str]:
         for item in items
         if isinstance(item, list) and len(item) >= 2 and isinstance(item[1], str)
     }
-
-
-async def _sleep_with_abort(
-    duration: float,
-    abort_check: Callable[[], str | None] | None,
-) -> None:
-    if abort_check is None or duration <= ABORT_SLICE_SECONDS:
-        await asyncio.sleep(duration)
-        return
-    remaining = duration
-    while remaining > 0:
-        step = min(remaining, ABORT_SLICE_SECONDS)
-        await asyncio.sleep(step)
-        reason = abort_check()
-        if reason:
-            raise WaitInterrupted(reason)
-        remaining -= step
 
 
 def _submit_detail(error: Any, node_errors: Any) -> str:

@@ -86,18 +86,6 @@ def scoped_id(event: AstrMessageEvent, raw_id: str) -> str:
     return f"{plat}:{raw_id}" if plat else raw_id
 
 
-def is_group_message(event: AstrMessageEvent) -> bool:
-    """判断事件是否来自群聊。
-
-    Args:
-        event: 消息事件。
-
-    Returns:
-        群号非空时为 True。
-    """
-    return bool(event.get_group_id())
-
-
 def group_id(event: AstrMessageEvent) -> str | None:
     """取事件所属群号。
 
@@ -184,10 +172,8 @@ class AccessController:
             命中白名单时为 True。
         """
         plat = platform_name(event)
-        if is_group_message(event):
-            gid = group_id(event)
-            if not gid:
-                return False
+        gid = group_id(event)
+        if gid:
             return _matches_whitelist(
                 self.whitelist_ids,
                 plat,
@@ -212,10 +198,8 @@ class AccessController:
             return False, "🚫 工作流工具已全局锁定，仅管理员可用"
 
         bypass = is_admin and self.settings.admin_bypass.whitelist
-        if is_group_message(event):
-            gid = group_id(event)
-            if not gid:
-                return False, "⚠️ 无法获取群号"
+        gid = group_id(event)
+        if gid:
             if not self.is_whitelisted(event) and not bypass:
                 return False, f"🚫 本群({scoped_id(event, gid)})不在白名单中"
         elif not self.is_whitelisted(event) and not bypass:
@@ -279,10 +263,8 @@ class AccessController:
         Returns:
             级别名。
         """
-        if is_group_message(event):
-            gid = group_id(event)
-            if not gid:
-                return self.settings.default_group_policy
+        gid = group_id(event)
+        if gid:
             for candidate in _group_candidates(gid):
                 key = scoped_id(event, candidate)
                 if key in self.group_policies:

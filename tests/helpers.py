@@ -204,9 +204,7 @@ def collect(gen) -> list:
 
 async def wait_background(plugin) -> None:
     """等待插件当前全部后台任务结束。"""
-    tasks = list(plugin.jobs.tasks)
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+    await plugin.runner.wait_idle()
 
 
 def run_tool(plugin, name: str, event, **arguments):

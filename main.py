@@ -2,32 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
-from .comfy_runner.core.runner import (
-    BackgroundJobs,
-    ConcurrencyGate,
-    WorkflowExecutor,
-    WorkflowRunner,
-)
-from .comfy_runner.core.workflows import load_contracts
+from .comfy_runner.core.runner import WorkflowRunner
+from .comfy_runner.core.workflows import WorkflowCatalog, load_contracts
 from .comfy_runner.entries import commands
 from .comfy_runner.entries.commands import CommandContext, InteractiveManager
 from .comfy_runner.entries.tools import TOOL_NAMES, build_function_tools
 from .comfy_runner.entries.web import WebController
 from .comfy_runner.infra.access import AccessController, load_lexicon
 from .comfy_runner.infra.comfy import ComfyClient
-from .comfy_runner.infra.config import (
-    PLUGIN_DIR,
-    Config,
-    clear_temp_dir,
-    prepare_data_dir,
-)
+from .comfy_runner.infra.config import PLUGIN_DIR, Config, prepare_data_dir
+from .comfy_runner.infra.media import TempArtifactStore
 from .comfy_runner.infra.sqlite import TaskStore
 
 
@@ -62,22 +52,22 @@ class ComfyUIPlugin(Star):
             timeout=execution.timeout_seconds,
             poll_interval=execution.poll_interval_seconds,
         )
-        self.gate = ConcurrencyGate(execution.max_concurrency)
-        self.jobs = BackgroundJobs()
+        artifacts = TempArtifactStore(self.cfg.temp_dir, self.client.download)
+        artifacts.clear()
         self.tasks = TaskStore(self.cfg.tasks_db_path)
-        self.contracts = load_contracts(self.cfg.workflow_dir, PLUGIN_DIR)
-        self.model_contracts = [
-            contract for contract in self.contracts if contract.model_visible
-        ]
+        self.catalog = WorkflowCatalog(
+            self.cfg.workflow_dir,
+            PLUGIN_DIR,
+            self.client.object_info,
+        )
+        contracts = load_contracts(self.cfg.workflow_dir, PLUGIN_DIR)
         self.runner = WorkflowRunner(
             self.access,
-            WorkflowExecutor(self.client),
-            self.gate,
-            self.jobs,
-            {contract.name: contract for contract in self.model_contracts},
-            self.cfg.temp_dir,
+            self.client,
+            execution.max_concurrency,
+            contracts,
+            artifacts,
             self.tasks,
-            {contract.name: contract for contract in self.contracts},
         )
         self.interactive = InteractiveManager(
             self.runner,
@@ -87,12 +77,15 @@ class ComfyUIPlugin(Star):
         self.cmd_ctx = CommandContext(
             self.cfg,
             self.access,
-            self.client,
-            PLUGIN_DIR,
-            tuple(self.contracts),
+            self.catalog,
+            self.runner,
             self.interactive,
         )
-        self.web = WebController(self)
+        self.web = WebController(
+            self.catalog,
+            lambda: [contract.name for contract in self.runner.model_contracts],
+            self.reload_contracts,
+        )
         if hasattr(self.context, "register_web_api"):
             self.web.register(self.context)
 
@@ -103,12 +96,12 @@ class ComfyUIPlugin(Star):
             f"白名单: {len(self.access.whitelist_ids)} 条"
         )
         workflow_names = ", ".join(self.cmd_ctx.workflow_names) or "无"
-        model_names = ", ".join(c.name for c in self.model_contracts) or "无"
+        model_names = ", ".join(c.name for c in self.runner.model_contracts) or "无"
         logger.info(
             f"[ComfyUI] 可用工作流: {workflow_names} | 模型可见: {model_names}"
         )
         logger.info(
-            f"[ComfyUI] 执行上限: 并发 {self.gate.limit} | "
+            f"[ComfyUI] 执行上限: 并发 {self.runner.concurrency_limit} | "
             f"超时 {execution.timeout_seconds} 秒 | "
             f"轮询 {execution.poll_interval_seconds} 秒"
         )
@@ -133,22 +126,8 @@ class ComfyUIPlugin(Star):
             ContractError: 任一契约文件不可读、不符合 Schema 或语义不成立。
         """
         contracts = load_contracts(self.cfg.workflow_dir, PLUGIN_DIR)
-        model_contracts = [
-            contract for contract in contracts if contract.model_visible
-        ]
-        self.contracts = contracts
-        self.model_contracts = model_contracts
-        self.runner.catalog.clear()
-        self.runner.catalog.update(
-            {contract.name: contract for contract in model_contracts}
-        )
-        self.runner.all_contracts.clear()
-        self.runner.all_contracts.update(
-            {contract.name: contract for contract in contracts}
-        )
-        names = tuple(contract.name for contract in contracts)
-        self.cmd_ctx = replace(self.cmd_ctx, contracts=tuple(contracts))
-        self._sync_tool_registration(bool(model_contracts))
+        names = self.runner.reload_contracts(contracts)
+        self._sync_tool_registration(self.runner.has_workflows)
         logger.info(f"[ComfyUI] 工具契约已刷新，当前可用: {', '.join(names) or '无'}")
         return names
 
@@ -171,8 +150,7 @@ class ComfyUIPlugin(Star):
     async def terminate(self) -> None:
         """插件卸载或重载时取消交互向导、后台交付并清空临时目录。"""
         await self.interactive.cancel_all()
-        await self.jobs.cancel_all()
-        clear_temp_dir(self.cfg.temp_dir)
+        await self.runner.shutdown()
         logger.info("[ComfyUI] 插件已卸载")
 
     @filter.command_group("comfy")
@@ -182,51 +160,49 @@ class ComfyUIPlugin(Star):
     @comfy.command("help")
     async def cmd_comfy_help(self, event: AstrMessageEvent):
         """显示帮助。"""
-        async for result in commands.help_command(self.cmd_ctx, event):
-            yield result
+        yield event.plain_result(await commands.help_command(self.cmd_ctx, event))
 
-    @comfy.command("policy", alias={"banlevel"})
+    @comfy.command("policy")
     async def cmd_set_policy(self, event: AstrMessageEvent):
-        """查看或设置本群违禁级别。"""
-        async for result in commands.set_policy(self.cmd_ctx, event):
-            yield result
+        """查看或设置本群的违禁级别。"""
+        yield event.plain_result(await commands.set_policy(self.cmd_ctx, event))
 
     @comfy.command("lock")
     async def cmd_comfy_lock(self, event: AstrMessageEvent):
         """切换全局锁定。"""
-        async for result in commands.toggle_lockdown(self.cmd_ctx, event):
-            yield result
+        yield event.plain_result(await commands.toggle_lockdown(self.cmd_ctx, event))
 
     @comfy.command("ls")
     async def cmd_comfy_list(self, event: AstrMessageEvent):
         """列出工作流与契约状态。"""
-        async for result in commands.list_workflows(self.cmd_ctx, event):
-            yield result
+        yield event.plain_result(await commands.list_workflows(self.cmd_ctx, event))
 
     @comfy.command("run")
     async def cmd_comfy_run(self, event: AstrMessageEvent):
         """手动触发工作流并逐轮收集参数。"""
-        async for result in commands.run_workflow_command(self.cmd_ctx, event):
-            yield result
+        query = commands.command_arguments(event)
+        reply = await self.interactive.start_run(event, self.runner.contracts, query)
+        yield event.plain_result(reply)
 
     @comfy.command("cancel")
     async def cmd_comfy_cancel(self, event: AstrMessageEvent):
         """取消当前交互参数收集或指定任务。"""
-        async for result in commands.cancel_workflow_command(self.cmd_ctx, event):
-            yield result
+        yield event.plain_result(
+            await commands.cancel_workflow_command(self.cmd_ctx, event)
+        )
 
     @comfy.command("check")
     async def cmd_comfy_check(self, event: AstrMessageEvent):
         """检查工具契约。"""
-        async for result in commands.check_contracts(self.cmd_ctx, event):
-            yield result
+        yield event.plain_result(await commands.check_contracts(self.cmd_ctx, event))
 
     @comfy.command("reload")
     async def cmd_comfy_reload(self, event: AstrMessageEvent):
         """重新加载工具契约。"""
-        async for result in commands.reload_contracts_command(
-            self.cmd_ctx,
-            self.reload_contracts,
-            event,
-        ):
-            yield result
+        yield event.plain_result(
+            await commands.reload_contracts_command(
+                self.cmd_ctx,
+                self.reload_contracts,
+                event,
+            )
+        )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -13,7 +14,7 @@ from ..core.workflows import ContractError
 from ..infra.comfy import ComfyError
 from ..infra.media import MediaError
 
-ToolHandler = Callable[..., Awaitable[str]]
+ToolHandler = Callable[..., Awaitable[Any]]
 
 LIST_NAME = "comfy_list"
 INSPECT_NAME = "comfy_inspect"
@@ -158,10 +159,13 @@ def build_function_tools(
     return built
 
 
-def _guard(name: str, handler: ToolHandler) -> ToolHandler:
+def _guard(name: str, handler: ToolHandler) -> Callable[..., Awaitable[str]]:
     async def guarded(event: AstrMessageEvent, **arguments: Any) -> str:
         try:
-            return await handler(event, **arguments)
+            result = await handler(event, **arguments)
+            if isinstance(result, str):
+                return result
+            return json.dumps(result, ensure_ascii=False, indent=2)
         except WorkflowRejected as exc:
             logger.info(f"[ComfyUI] {name} 拒绝本次调用: {exc}")
             return str(exc)
