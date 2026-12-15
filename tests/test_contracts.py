@@ -106,6 +106,7 @@ def test_fixed_tool_registration_follows_model_visibility(tmp_path, monkeypatch)
     assert set(execute_tool.parameters["properties"]) == {
         "workflow",
         "arguments",
+        "loras",
         "deliver",
     }
 

@@ -141,6 +141,7 @@ export function contractToDraft(rawContract, stem, nodes) {
     model_visible: Boolean(source.model_visible),
     inputs: inputRows(source.inputs),
     outputs: outputRows(source.outputs),
+    loras: loraRows(source.loras),
   };
 }
 
@@ -173,10 +174,16 @@ export function draftToContract(draft) {
     }),
     errors,
   );
+  const loras = collectNamedEntries(
+    draft.loras ?? [],
+    "LoRA 挂载点",
+    loraSpec,
+    errors,
+  );
   if (errors.length > 0) {
     throw new Error(errors.join("\n"));
   }
-  return {
+  const result = {
     version: 1,
     name: String(draft.name ?? "").trim(),
     description: String(draft.description ?? "").trim(),
@@ -184,6 +191,10 @@ export function draftToContract(draft) {
     inputs,
     outputs,
   };
+  if (Object.keys(loras).length > 0) {
+    result.loras = loras;
+  }
+  return result;
 }
 
 /**
@@ -224,15 +235,32 @@ export function draftToSafeObject(draft) {
     };
   }
 
+  const loras = {};
+  for (const [index, row] of (draft?.loras ?? []).entries()) {
+    let key = String(row.key ?? "").trim();
+    if (!key) {
+      key = `__unnamed_lora_${index + 1}`;
+      warnings.push(`第 ${index + 1} 个 LoRA 挂载点未填写名称（源码中暂以占位名展示）`);
+    } else if (Object.hasOwn(loras, key)) {
+      warnings.push(`LoRA 挂载点名「${key}」重复`);
+      key = `${key}__dup_${index + 1}`;
+    }
+    loras[key] = loraSpec(row);
+  }
+
+  const contract = {
+    version: 1,
+    name: String(draft?.name ?? "").trim(),
+    description: String(draft?.description ?? "").trim(),
+    model_visible: Boolean(draft?.model_visible),
+    inputs,
+    outputs,
+  };
+  if (Object.keys(loras).length > 0) {
+    contract.loras = loras;
+  }
   return {
-    contract: {
-      version: 1,
-      name: String(draft?.name ?? "").trim(),
-      description: String(draft?.description ?? "").trim(),
-      model_visible: Boolean(draft?.model_visible),
-      inputs,
-      outputs,
-    },
+    contract,
     warnings,
   };
 }
@@ -702,4 +730,41 @@ function assignLimit(spec, name, raw) {
   if (!text) return;
   const value = Number(text);
   spec[name] = Number.isFinite(value) ? value : text;
+}
+
+
+export function newLoraRow(nodeId = "") {
+  return {
+    key: "",
+    description: "",
+    node: String(nodeId ?? ""),
+    allowText: "",
+  };
+}
+
+function loraRows(loras) {
+  if (!loras || typeof loras !== "object") return [];
+  return Object.entries(loras).map(([key, spec]) => ({
+    key,
+    description: String(spec?.description ?? ""),
+    node: String(spec?.target?.node ?? ""),
+    allowText: Array.isArray(spec?.allow) ? spec.allow.join(", ") : "",
+  }));
+}
+
+function loraSpec(row) {
+  const spec = {
+    description: String(row?.description ?? "").trim(),
+    target: {
+      node: String(row?.node ?? "").trim(),
+    },
+  };
+  const allow = String(row?.allowText ?? "")
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (allow.length > 0) {
+    spec.allow = Array.from(new Set(allow));
+  }
+  return spec;
 }

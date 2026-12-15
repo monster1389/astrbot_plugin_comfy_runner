@@ -398,3 +398,250 @@ def _row_to_artifact(row: sqlite3.Row) -> StoredArtifact:
         text=row["text_content"],
         downloaded=bool(row["downloaded"]),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LoraMetadata:
+    """按 LoRA 文件名维护的全局人工元数据。"""
+
+    name: str
+    description: str = ""
+    trigger_words: tuple[str, ...] = ()
+    default_strength: float | None = None
+    updated_at: float = 0.0
+
+
+class LoraStore:
+    """基于现有 SQLite 数据库的全局 LoRA 元数据存储。"""
+
+    def __init__(self, db_path: Path) -> None:
+        """初始化数据库文件与表结构。
+
+        Args:
+            db_path: 复用的 SQLite 数据库文件路径。
+        """
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def list_all(self) -> dict[str, LoraMetadata]:
+        """读取全部已保存的 LoRA 元数据。
+
+        Returns:
+            按 LoRA 文件名索引的元数据字典。
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM lora_metadata ORDER BY name ASC"
+            ).fetchall()
+        return {str(row["name"]): _row_to_lora_metadata(row) for row in rows}
+
+    def get_many(self, names: Sequence[str]) -> dict[str, LoraMetadata]:
+        """批量读取指定 LoRA 文件名的元数据。
+
+        Args:
+            names: 目标 LoRA 文件名序列。
+
+        Returns:
+            命中的 ``文件名 -> LoraMetadata`` 映射。
+        """
+        unique = list(dict.fromkeys(name for name in names if name))
+        if not unique:
+            return {}
+        placeholders = ", ".join("?" for _ in unique)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM lora_metadata WHERE name IN ({placeholders})",
+                unique,
+            ).fetchall()
+        return {str(row["name"]): _row_to_lora_metadata(row) for row in rows}
+
+    def upsert(
+        self,
+        name: str,
+        description: str = "",
+        trigger_words: Sequence[str] = (),
+        default_strength: float | None = None,
+    ) -> LoraMetadata | None:
+        """写入或更新单条 LoRA 元数据；三项皆空时删除记录。
+
+        Args:
+            name: LoRA 相对路径。
+            description: 用途、角色或画风说明。
+            trigger_words: 触发词列表。
+            default_strength: 可选推荐强度。
+
+        Returns:
+            保存后的元数据对象；记录被清空删除时返回 None。
+
+        Raises:
+            ValueError: LoRA 名称为空或推荐强度非法。
+        """
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ValueError("LoRA 名称不能为空")
+        cleaned_desc, cleaned_words, strength = _clean_lora_fields(
+            description,
+            trigger_words,
+            default_strength,
+        )
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            if not cleaned_desc and not cleaned_words and strength is None:
+                conn.execute(
+                    "DELETE FROM lora_metadata WHERE name = ?",
+                    (cleaned_name,),
+                )
+                return None
+            conn.execute(
+                "INSERT INTO lora_metadata ("
+                "name, description, trigger_words_json, default_strength, updated_at"
+                ") VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET "
+                "description = excluded.description, "
+                "trigger_words_json = excluded.trigger_words_json, "
+                "default_strength = excluded.default_strength, "
+                "updated_at = excluded.updated_at",
+                (
+                    cleaned_name,
+                    cleaned_desc,
+                    json.dumps(list(cleaned_words), ensure_ascii=False),
+                    strength,
+                    now,
+                ),
+            )
+        return LoraMetadata(
+            name=cleaned_name,
+            description=cleaned_desc,
+            trigger_words=cleaned_words,
+            default_strength=strength,
+            updated_at=now,
+        )
+
+    def upsert_many(
+        self,
+        items: Sequence[tuple[str, str, Sequence[str], float | None]],
+    ) -> None:
+        """在单个事务内批量更新或清理多条 LoRA 元数据。
+
+        Args:
+            items: ``(name, description, trigger_words, default_strength)`` 元组序列。
+
+        Raises:
+            ValueError: 任一条目的名称为空或推荐强度非法。
+        """
+        prepared: list[tuple[str, str, tuple[str, ...], float | None]] = []
+        for name, description, trigger_words, default_strength in items:
+            cleaned_name = name.strip()
+            if not cleaned_name:
+                raise ValueError("LoRA 名称不能为空")
+            cleaned_desc, cleaned_words, strength = _clean_lora_fields(
+                description,
+                trigger_words,
+                default_strength,
+            )
+            prepared.append((cleaned_name, cleaned_desc, cleaned_words, strength))
+
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            for cleaned_name, cleaned_desc, cleaned_words, strength in prepared:
+                if not cleaned_desc and not cleaned_words and strength is None:
+                    conn.execute(
+                        "DELETE FROM lora_metadata WHERE name = ?",
+                        (cleaned_name,),
+                    )
+                    continue
+                conn.execute(
+                    "INSERT INTO lora_metadata ("
+                    "name, description, trigger_words_json, "
+                    "default_strength, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET "
+                    "description = excluded.description, "
+                    "trigger_words_json = excluded.trigger_words_json, "
+                    "default_strength = excluded.default_strength, "
+                    "updated_at = excluded.updated_at",
+                    (
+                        cleaned_name,
+                        cleaned_desc,
+                        json.dumps(list(cleaned_words), ensure_ascii=False),
+                        strength,
+                        now,
+                    ),
+                )
+
+    def delete(self, name: str) -> bool:
+        """删除单条 LoRA 元数据记录。
+
+        Args:
+            name: LoRA 相对路径。
+
+        Returns:
+            实际删除了记录时为 True。
+        """
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "DELETE FROM lora_metadata WHERE name = ?",
+                (name,),
+            )
+            return cursor.rowcount > 0
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS lora_metadata (
+                    name TEXT PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    trigger_words_json TEXT NOT NULL,
+                    default_strength REAL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+
+
+def _clean_lora_fields(
+    description: str,
+    trigger_words: Sequence[str],
+    default_strength: float | None,
+) -> tuple[str, tuple[str, ...], float | None]:
+    cleaned_desc = description.strip()
+    cleaned_words: list[str] = []
+    seen: set[str] = set()
+    for word in trigger_words:
+        text = word.strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned_words.append(text)
+    strength: float | None = None
+    if default_strength is not None:
+        if isinstance(default_strength, bool) or not isinstance(
+            default_strength, (int, float)
+        ):
+            raise ValueError("推荐强度必须是数字")
+        strength = float(default_strength)
+    return cleaned_desc, tuple(cleaned_words), strength
+
+
+def _row_to_lora_metadata(row: sqlite3.Row) -> LoraMetadata:
+    raw_words = json.loads(str(row["trigger_words_json"]))
+    words = (
+        tuple(str(item) for item in raw_words)
+        if isinstance(raw_words, list)
+        else ()
+    )
+    raw_strength = row["default_strength"]
+    return LoraMetadata(
+        name=str(row["name"]),
+        description=str(row["description"]),
+        trigger_words=words,
+        default_strength=float(raw_strength) if raw_strength is not None else None,
+        updated_at=float(row["updated_at"]),
+    )

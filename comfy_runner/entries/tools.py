@@ -27,7 +27,10 @@ LIST_DESCRIPTION = (
     "列出可用的 ComfyUI 工作流。用户要生成图片、改图或生成视频，或提到 ComfyUI 时，"
     "先调用本工具。不要用 shell、python、curl 直接请求 ComfyUI 的 HTTP 接口。"
 )
-INSPECT_DESCRIPTION = "查看一个 ComfyUI 工作流的参数名、类型、约束与产物类型"
+INSPECT_DESCRIPTION = (
+    "查看一个 ComfyUI 工作流的参数名、类型、约束、LoRA 挂载点与产物类型；"
+    "传入 lora_query 时按关键词搜索该工作流可用的 LoRA 及其触发词与推荐强度"
+)
 EXECUTE_DESCRIPTION = (
     "提交一次 ComfyUI 工作流执行，是调用 ComfyUI 的唯一入口；提交成功后立即返回"
     "任务 ID，可根据 deliver 参数决定完成后是否自动发送到当前会话"
@@ -51,7 +54,20 @@ LIST_PARAMETERS: dict[str, Any] = {
 
 INSPECT_PARAMETERS: dict[str, Any] = {
     "type": "object",
-    "properties": {"workflow": WORKFLOW_PROPERTY},
+    "properties": {
+        "workflow": WORKFLOW_PROPERTY,
+        "lora_query": {
+            "type": "string",
+            "description": (
+                "可选，按关键词筛选该工作流可用的 LoRA 及其触发词与推荐强度；"
+                "传 '*' 列出全部允许的 LoRA"
+            ),
+        },
+        "lora_slot": {
+            "type": "string",
+            "description": "可选，指定查询的 LoRA 挂载点名称",
+        },
+    },
     "required": ["workflow"],
     "additionalProperties": False,
 }
@@ -63,6 +79,14 @@ EXECUTE_PARAMETERS: dict[str, Any] = {
         "arguments": {
             "type": "object",
             "description": "按该工作流的参数契约传入；不需要参数时可省略",
+        },
+        "loras": {
+            "type": "object",
+            "description": (
+                "可选，按该工作流的 LoRA 挂载点名称映射 LoRA 列表，"
+                "每项含 name、可选 strength 与可选 strength_clip；"
+                "省略保留工作流默认 LoRA，传空列表 [] 清空，传非空列表整体替换"
+            ),
         },
         "deliver": {
             "type": "boolean",

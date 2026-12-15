@@ -13,6 +13,7 @@ import {
   draftSnapshot,
   draftToContract,
   draftToSafeObject,
+  newLoraRow,
 } from "./state.js";
 import {
   renderModal,
@@ -28,6 +29,7 @@ const UPLOAD_ROUTE = "workflow/upload";
 const SAVE_ROUTE = "workflow/contract";
 const PREVIEW_ROUTE = "workflow/preview";
 const DELETE_ROUTE = "workflow/delete";
+const LORAS_ROUTE = "loras";
 
 const REMOTE_TYPE_MAP = {
   INT: "integer",
@@ -87,6 +89,7 @@ const elements = {
   workspace: document.getElementById("workspace"),
   uploadInput: document.getElementById("upload-input"),
   importButton: document.getElementById("btn-import"),
+  lorasButton: document.getElementById("btn-loras"),
   checkRemoteButton: document.getElementById("btn-check-remote"),
   modalRoot: document.getElementById("modal-root"),
   dropOverlay: document.getElementById("drop-overlay"),
@@ -797,6 +800,11 @@ function handleFormEvent(event) {
     updateOutputRow(Number(outputCard.dataset.outputIndex), target.dataset.outputField, target);
     return;
   }
+  const loraCard = target.closest("[data-lora-index]");
+  if (loraCard) {
+    updateLoraRow(Number(loraCard.dataset.loraIndex), target.dataset.loraField, target);
+    return;
+  }
   if (target.dataset.basicField) {
     updateBasics(target.dataset.basicField, target);
   }
@@ -949,6 +957,25 @@ function handleActionClick(event) {
     case "apply-remote-field":
       applyRemoteField(Number(inputIndex));
       return;
+    case "add-lora": {
+      if (!Array.isArray(state.draft.loras)) state.draft.loras = [];
+      const idx = state.draft.loras.length;
+      const firstNode = (state.detail?.nodes ?? []).find((n) => n.lora_supported);
+      state.draft.loras.push(newLoraRow(firstNode?.id ?? ""));
+      renderWorkspace();
+      syncDirtyState();
+      focusElement(`#lora-${idx}-key`);
+      return;
+    }
+    case "remove-lora": {
+      const loraCard = button.closest("[data-lora-index]");
+      if (!loraCard) return;
+      state.draft.loras.splice(Number(loraCard.dataset.loraIndex), 1);
+      renderWorkspace();
+      syncDirtyState();
+      scheduleLivePreview();
+      return;
+    }
     case "add-output": {
       const idx = state.draft.outputs.length;
       state.draft.outputs.push(newOutputRow());
@@ -1052,6 +1079,10 @@ async function handleModalClick(event) {
       if (next) next();
       return;
     }
+    case "save-loras": {
+      await saveLorasMetadata();
+      return;
+    }
     case "save-and-continue": {
       const next = state.pendingAction;
       await runTask(async () => {
@@ -1076,6 +1107,10 @@ function bindEvents() {
     state.modal = null;
     renderModalLayer();
     guardUnsaved(() => runTask(() => uploadWorkflow(file)));
+  });
+
+  elements.lorasButton.addEventListener("click", () => {
+    openLorasModal();
   });
 
   elements.checkRemoteButton.addEventListener("click", () => {
@@ -1108,6 +1143,7 @@ function bindEvents() {
   elements.workspace.addEventListener("input", handleFormEvent);
   elements.workspace.addEventListener("change", handleFormEvent);
   elements.modalRoot.addEventListener("click", handleModalClick);
+  elements.modalRoot.addEventListener("input", handleModalInput);
 
   document.addEventListener("click", (event) => {
     if (!state.uiState.moreMenuOpen) return;
@@ -1193,3 +1229,116 @@ async function start() {
 }
 
 await start();
+
+
+function updateLoraRow(index, field, target) {
+  const row = state.draft?.loras?.[index];
+  if (!row || !field) return;
+  row[field] = target.value;
+  syncDirtyState();
+  scheduleLivePreview();
+}
+
+async function openLorasModal() {
+  state.modal = {
+    kind: "loras",
+    loading: true,
+    saving: false,
+    query: "",
+    remoteAvailable: true,
+    remoteError: "",
+    error: "",
+    items: [],
+  };
+  renderModalLayer();
+  try {
+    const data = await bridge.apiGet(LORAS_ROUTE);
+    if (state.modal?.kind !== "loras") return;
+    state.modal.loading = false;
+    state.modal.remoteAvailable = Boolean(data.remote_available);
+    state.modal.remoteError = String(data.remote_error ?? "");
+    state.modal.items = (data.items ?? []).map((item) => ({
+      name: String(item.name ?? ""),
+      existsRemote: Boolean(item.exists_remote),
+      description: String(item.description ?? ""),
+      triggerText: Array.isArray(item.trigger_words)
+        ? item.trigger_words.join(", ")
+        : "",
+      strengthText:
+        item.default_strength === null || item.default_strength === undefined
+          ? ""
+          : String(item.default_strength),
+    }));
+    renderModalLayer();
+  } catch (err) {
+    if (state.modal?.kind !== "loras") return;
+    state.modal.loading = false;
+    state.modal.error = err.message || "加载 LoRA 元数据失败";
+    renderModalLayer();
+  }
+}
+
+function handleModalInput(event) {
+  if (state.modal?.kind !== "loras") return;
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  if (target.id === "lora-meta-search") {
+    state.modal.query = target.value;
+    renderModalLayer();
+    const input = document.getElementById("lora-meta-search");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+    return;
+  }
+  const rowEl = target.closest("[data-lora-meta-index]");
+  if (!rowEl) return;
+  const item = state.modal.items?.[Number(rowEl.dataset.loraMetaIndex)];
+  const field = target.dataset.loraMetaField;
+  if (item && field) {
+    item[field] = target.value;
+  }
+}
+
+async function saveLorasMetadata() {
+  if (state.modal?.kind !== "loras") return;
+  const payloadItems = [];
+  for (const item of state.modal.items ?? []) {
+    const strengthRaw = String(item.strengthText ?? "").trim();
+    let defaultStrength = null;
+    if (strengthRaw !== "") {
+      const parsed = Number(strengthRaw);
+      if (!Number.isFinite(parsed)) {
+        state.modal.error = `LoRA ${item.name} 的推荐强度必须是有效数字`;
+        renderModalLayer();
+        return;
+      }
+      defaultStrength = parsed;
+    }
+    const triggerWords = String(item.triggerText ?? "")
+      .split(/[\n,]+/)
+      .map((word) => word.trim())
+      .filter(Boolean);
+    payloadItems.push({
+      name: item.name,
+      description: String(item.description ?? "").trim(),
+      trigger_words: triggerWords,
+      default_strength: defaultStrength,
+    });
+  }
+  state.modal.error = "";
+  state.modal.saving = true;
+  renderModalLayer();
+  try {
+    await bridge.apiPost(LORAS_ROUTE, { items: payloadItems });
+    state.modal = null;
+    renderModalLayer();
+    showToast("LoRA 元数据已保存");
+  } catch (err) {
+    if (state.modal?.kind !== "loras") return;
+    state.modal.saving = false;
+    state.modal.error = err.message || "保存 LoRA 元数据失败";
+    renderModalLayer();
+  }
+}

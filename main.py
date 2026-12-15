@@ -18,7 +18,7 @@ from .comfy_runner.infra.access import AccessController, load_lexicon
 from .comfy_runner.infra.comfy import ComfyClient
 from .comfy_runner.infra.config import PLUGIN_DIR, Config, prepare_data_dir
 from .comfy_runner.infra.media import TempArtifactStore
-from .comfy_runner.infra.sqlite import TaskStore
+from .comfy_runner.infra.sqlite import LoraStore, TaskStore
 
 
 class ComfyUIPlugin(Star):
@@ -55,6 +55,7 @@ class ComfyUIPlugin(Star):
         artifacts = TempArtifactStore(self.cfg.temp_dir, self.client.download)
         artifacts.clear()
         self.tasks = TaskStore(self.cfg.tasks_db_path)
+        self.loras = LoraStore(self.cfg.tasks_db_path)
         self.catalog = WorkflowCatalog(
             self.cfg.workflow_dir,
             PLUGIN_DIR,
@@ -68,6 +69,7 @@ class ComfyUIPlugin(Star):
             contracts,
             artifacts,
             self.tasks,
+            self.loras,
         )
         self.interactive = InteractiveManager(
             self.runner,
@@ -85,6 +87,7 @@ class ComfyUIPlugin(Star):
             self.catalog,
             lambda: [contract.name for contract in self.runner.model_contracts],
             self.reload_contracts,
+            self.loras,
         )
         if hasattr(self.context, "register_web_api"):
             self.web.register(self.context)

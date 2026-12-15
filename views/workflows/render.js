@@ -226,6 +226,10 @@ export function renderModal(modal) {
     ].join("");
   }
 
+  if (modal.kind === "loras") {
+    return renderLorasModal(modal);
+  }
+
   if (modal.kind === "unsaved") {
     return [
       `<div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="modal-title">`,
@@ -489,6 +493,7 @@ function renderFormPanel(detail, draft, state) {
     `<div class="tab-panel" data-panel="form"${panelHidden(state, "form")}>`,
     renderBasicsSection(draft),
     renderInputsSection(detail, draft, state),
+    renderLorasSection(detail, draft),
     renderOutputsSection(detail, draft),
     `</div>`,
   ].join("\n");
@@ -1095,4 +1100,131 @@ function isOutputNode(node) {
 function findNode(nodes, nodeId) {
   const list = Array.isArray(nodes) ? nodes : [];
   return list.find((node) => String(node.id) === String(nodeId)) ?? null;
+}
+
+
+function renderLorasSection(detail, draft) {
+  const rows = Array.isArray(draft.loras) ? draft.loras : [];
+  const rowsHtml = rows.length
+    ? rows.map((row, index) => renderLoraRow(detail, row, index)).join("\n")
+    : `<div class="empty-inline">可选配置：为工作流绑定一个或多个 LoRA 节点（支持 Power Lora Loader、LoraLoaderModelOnly、LoraLoader）。</div>`;
+
+  return [
+    `<section class="section">`,
+    `<div class="section-head">`,
+    `<div class="section-title-group">`,
+    `<h3>LoRA 映射</h3>`,
+    `<span class="pill-count">${rows.length}</span>`,
+    `</div>`,
+    `<div class="section-actions">`,
+    `<button type="button" class="btn btn-sm" data-action="add-lora">${ICONS.plus}<span>添加挂载点</span></button>`,
+    `</div>`,
+    `</div>`,
+    `<div class="mapping-list">${rowsHtml}</div>`,
+    `</section>`,
+  ].join("\n");
+}
+
+function renderLoraRow(detail, row, index) {
+  const id = (suffix) => `lora-${index}-${suffix}`;
+  const nodes = Array.isArray(detail.nodes) ? detail.nodes : [];
+  const supported = nodes.filter((node) => node.lora_supported);
+  const options = ['<option value="">请选择 LoRA 节点</option>'];
+  const seen = new Set();
+  for (const node of supported) {
+    seen.add(node.id);
+    const selected = row.node === node.id ? " selected" : "";
+    options.push(
+      `<option value="${escapeHtml(node.id)}"${selected}>#${escapeHtml(node.id)} ${escapeHtml(node.title)} (${escapeHtml(node.class_type)})</option>`,
+    );
+  }
+  if (row.node && !seen.has(row.node)) {
+    options.push(
+      `<option value="${escapeHtml(row.node)}" selected>#${escapeHtml(row.node)} (非支持节点或已移除)</option>`,
+    );
+  }
+
+  return [
+    `<div class="output-row" data-lora-index="${index}">`,
+    `<div class="output-row-head">`,
+    `<span class="output-row-title">LoRA 挂载点 #${index + 1}</span>`,
+    `<button type="button" class="icon-btn is-danger" data-action="remove-lora" title="删除 LoRA 挂载点">${ICONS.trash}</button>`,
+    `</div>`,
+    `<div class="grid-4">`,
+    renderTextRow(id("key"), "挂载点名", 'data-lora-field="key"', row.key, "如 main / high_noise"),
+    renderTextRow(id("description"), "说明", 'data-lora-field="description"', row.description, "用途说明"),
+    renderSelectRow(id("node"), "目标节点", 'data-lora-field="node"', options.join("")),
+    renderTextRow(id("allowText"), "允许范围（逗号分隔，留空=全部）", 'data-lora-field="allowText"', row.allowText, "如 anima/*"),
+    `</div>`,
+    `</div>`,
+  ].join("\n");
+}
+
+function renderLorasModal(modal) {
+  const query = String(modal.query ?? "").trim().toLowerCase();
+  const items = Array.isArray(modal.items) ? modal.items : [];
+  const filtered = items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => {
+      if (!query) return true;
+      const haystack = [
+        item.name,
+        item.description,
+        item.triggerText,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+
+  const statusNotice = modal.loading
+    ? `<p class="muted-text">正在读取远端 LoRA 列表与元数据...</p>`
+    : !modal.remoteAvailable && modal.remoteError
+      ? `<p class="inline-error">远端 ComfyUI 暂不可达（${escapeHtml(modal.remoteError)}），以下仅显示已保存的本地元数据。</p>`
+      : "";
+
+  const rowsHtml = modal.loading
+    ? ""
+    : filtered.length
+      ? filtered
+          .map(({ item, index }) => {
+            const badge = item.existsRemote
+              ? ""
+              : `<span class="muted-text">（远端不存在）</span>`;
+            return [
+              `<div class="output-row" data-lora-meta-index="${index}">`,
+              `<div class="output-row-head">`,
+              `<code class="output-row-title">${escapeHtml(item.name)}</code>${badge}`,
+              `</div>`,
+              `<div class="grid-3">`,
+              `<div class="field-row"><label>说明</label><input type="text" data-lora-meta-field="description" placeholder="角色、画风或用途说明" value="${escapeHtml(item.description)}"></div>`,
+              `<div class="field-row"><label>触发词（逗号分隔）</label><input type="text" data-lora-meta-field="triggerText" placeholder="如 siendfield, 1girl" value="${escapeHtml(item.triggerText)}"></div>`,
+              `<div class="field-row"><label>推荐强度</label><input type="text" data-lora-meta-field="strengthText" placeholder="默认 1.0" value="${escapeHtml(item.strengthText)}"></div>`,
+              `</div>`,
+              `</div>`,
+            ].join("\n");
+          })
+          .join("\n")
+      : `<div class="empty-inline">没有匹配的 LoRA 记录。</div>`;
+
+  return [
+    `<div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="modal-title">`,
+    `<div class="modal-head">`,
+    `<h2 id="modal-title">全局 LoRA 元数据</h2>`,
+    `<button type="button" class="icon-btn" data-modal-action="close" aria-label="关闭">${ICONS.close}</button>`,
+    `</div>`,
+    `<div class="modal-body">`,
+    `<div class="field-row">`,
+    `<input id="lora-meta-search" type="search" placeholder="搜索 LoRA 文件名、说明或触发词..." value="${escapeHtml(modal.query ?? "")}">`,
+    `</div>`,
+    statusNotice,
+    modal.error ? `<p class="inline-error">${escapeHtml(modal.error)}</p>` : "",
+    `<div class="lora-meta-list">${rowsHtml}</div>`,
+    `<div class="modal-foot">`,
+    `<button type="button" class="btn" data-modal-action="close">取消</button>`,
+    `<button type="button" class="btn btn-primary" data-modal-action="save-loras"${modal.loading || modal.saving ? " disabled" : ""}>${modal.saving ? "保存中..." : "保存全部"}</button>`,
+    `</div>`,
+    `</div>`,
+    `</div>`,
+  ].join("\n");
 }

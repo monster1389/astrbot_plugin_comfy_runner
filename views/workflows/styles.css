@@ -1731,3 +1731,17 @@ textarea.json-editor-sm {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+
+.modal-dialog-wide {
+  width: min(860px, 94vw);
+}
+
+.lora-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 56vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}

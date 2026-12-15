@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,15 @@ from jsonschema.exceptions import ValidationError
 
 from ..infra.comfy import ComfyError, artifact_ref, ensure_success
 from ..infra.sqlite import StoredArtifact
+from .loras import (
+    LORA_LOADER,
+    SUPPORTED_LORA_CLASSES,
+    LoraMapping,
+    extract_remote_loras,
+    lora_target_errors,
+    read_default_loras,
+    supports_clip,
+)
 
 CONTRACT_SUFFIX = ".tool.json"
 WORKFLOW_SUFFIX = ".json"
@@ -110,6 +119,7 @@ class ToolContract:
     model_visible: bool
     inputs: dict[str, ParameterMapping]
     outputs: dict[str, OutputMapping]
+    loras: dict[str, LoraMapping] = field(default_factory=dict)
 
     @property
     def workflow_path(self) -> Path:
@@ -302,6 +312,7 @@ def graph_target_errors(
         面向管理员的问题描述；为空表示映射成立。
     """
     errors = input_target_errors(contract, graph, label)
+    errors.extend(lora_target_errors(contract.loras, graph, label))
     errors.extend(_output_target_errors(contract, graph, label))
     errors.extend(_optional_value_errors(contract, graph, label))
     return errors
@@ -363,6 +374,16 @@ def remote_target_errors(
             errors.append(
                 f"{label}: 产物 {output.name} 的节点类型 {class_type} 不是输出节点"
             )
+
+    for mapping in contract.loras.values():
+        _, _, problem = _remote_definition(
+            graph,
+            mapping.node,
+            node_defs,
+            failures,
+        )
+        if problem is not None:
+            errors.append(f"{label}: LoRA 映射 {mapping.name} {problem}")
     return errors
 
 
@@ -415,7 +436,7 @@ def contract_view(
     Returns:
         只含名称、说明、参数 Schema 与产物类型的字典。
     """
-    return {
+    view: dict[str, Any] = {
         "name": contract.name,
         "description": contract.description,
         "parameters": build_parameter_schema(
@@ -427,6 +448,17 @@ def contract_view(
             for name in sorted(contract.outputs)
         },
     }
+    if contract.loras:
+        view["loras"] = {
+            name: {
+                "description": mapping.description,
+                "default": read_default_loras(graph[mapping.node]),
+                "supports_clip": supports_clip(graph[mapping.node]),
+            }
+            for name in sorted(contract.loras)
+            for mapping in (contract.loras[name],)
+        }
+    return view
 
 
 def parameter_defaults(
@@ -536,6 +568,15 @@ def _build_contract(path: Path, data: dict[str, Any]) -> ToolContract:
         )
         for name, spec in data["outputs"].items()
     }
+    loras = {
+        name: LoraMapping(
+            name=name,
+            description=spec["description"],
+            node=str(spec["target"]["node"]),
+            allow=tuple(str(item) for item in spec.get("allow", ())),
+        )
+        for name, spec in data.get("loras", {}).items()
+    }
     return ToolContract(
         path=path,
         version=data["version"],
@@ -544,6 +585,7 @@ def _build_contract(path: Path, data: dict[str, Any]) -> ToolContract:
         model_visible=data["model_visible"],
         inputs=inputs,
         outputs=outputs,
+        loras=loras,
     )
 
 
@@ -1151,6 +1193,18 @@ class WorkflowCatalog:
         """清空进程级节点定义缓存。"""
         self._node_def_cache.clear()
 
+    async def remote_loras(self) -> list[str]:
+        """实时读取 ComfyUI 远端可用的 LoRA 文件名列表。
+
+        Returns:
+            去重后的 LoRA 相对路径列表。
+        """
+        definition = await asyncio.wait_for(
+            self._fetch_object_info(LORA_LOADER),
+            timeout=self._object_info_timeout,
+        )
+        return extract_remote_loras(definition)
+
     def stems(self) -> list[str]:
         """列出目录内全部工作流与孤立契约的 stem。"""
         found: list[str] = []
@@ -1686,6 +1740,7 @@ def _restore_text(path: Path, previous: str | None) -> None:
 def _contract_node_ids(contract: ToolContract) -> list[str]:
     node_ids = [parameter.node for parameter in contract.inputs.values()]
     node_ids.extend(output.node for output in contract.outputs.values())
+    node_ids.extend(mapping.node for mapping in contract.loras.values())
     return node_ids
 
 
@@ -1710,6 +1765,7 @@ def _nodes(graph: dict[str, Any]) -> list[dict[str, Any]]:
                 "id": node_id,
                 "class_type": class_type,
                 "title": _node_title(node, class_type),
+                "lora_supported": class_type in SUPPORTED_LORA_CLASSES,
                 "fields": _node_fields(node.get("inputs")),
             }
         )

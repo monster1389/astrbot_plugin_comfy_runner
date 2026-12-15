@@ -34,9 +34,22 @@ from ..infra.media import (
 )
 from ..infra.sqlite import (
     TERMINAL_TASK_STATUSES,
+    LoraStore,
     StoredArtifact,
     TaskRecord,
     TaskStore,
+)
+from .loras import (
+    LORA_LOADER,
+    LoraSpec,
+    apply_loras,
+    extract_remote_loras,
+    has_non_empty_lora_items,
+    lora_target_errors,
+    query_slot_loras,
+    read_default_loras,
+    resolve_lora_selections,
+    supports_clip,
 )
 from .workflows import (
     ContractError,
@@ -224,6 +237,7 @@ class WorkflowRunner:
         contracts: Sequence[ToolContract],
         artifacts: TempArtifactStore,
         tasks: TaskStore,
+        loras: LoraStore | None = None,
     ) -> None:
         """记录入口需要的依赖并初始化并发名额、后台任务与契约集合。
 
@@ -234,6 +248,7 @@ class WorkflowRunner:
             contracts: 全部可用工作流契约。
             artifacts: 临时产物存储。
             tasks: 持久化任务账本。
+            loras: 可选全局 LoRA 元数据存储；缺省时复用 tasks 所在数据库。
         """
         self.access = access
         self.client = client
@@ -241,6 +256,7 @@ class WorkflowRunner:
         self._jobs = BackgroundJobs()
         self.artifacts = artifacts
         self.tasks = tasks
+        self.loras = loras if loras is not None else LoraStore(tasks.db_path)
         self._contracts: dict[str, ToolContract] = {
             contract.name: contract for contract in contracts
         }
@@ -313,33 +329,86 @@ class WorkflowRunner:
         self,
         event: AstrMessageEvent,
         workflow: str,
+        lora_query: str | None = None,
+        lora_slot: str | None = None,
     ) -> dict[str, Any]:
-        """返回一个工作流对模型公开的契约。
+        """返回一个工作流对模型公开的契约，或按关键词查询可用 LoRA 与触发词。
 
         Args:
             event: 触发本次调用的消息事件。
             workflow: 工作流名称。
+            lora_query: 可选 LoRA 搜索关键词；传入时改为按需查询 LoRA 详情。
+            lora_slot: 可选 LoRA 挂载点名称，配合 ``lora_query`` 缩小范围。
 
         Returns:
-            契约视图字典。
+            契约视图字典或 LoRA 查询结果字典。
 
         Raises:
             WorkflowRejected: 准入未通过。
-            ContractError: 工作流不存在。
+            ContractError: 工作流、挂载点或查询参数不合法。
+            ComfyError: 拉取远端 LoRA 列表失败。
         """
         self.admit(event)
+        if lora_query is not None and not isinstance(lora_query, str):
+            raise ContractError("参数 lora_query 必须是字符串")
+        if lora_slot is not None and not isinstance(lora_slot, str):
+            raise ContractError("参数 lora_slot 必须是字符串")
+
         contract = self._contract(workflow)
         graph = read_workflow(contract.workflow_path)
         problems = input_target_errors(contract, graph, contract.path.name)
+        problems.extend(lora_target_errors(contract.loras, graph, contract.path.name))
         if problems:
             raise ContractError("\n".join(problems))
-        return contract_view(contract, graph)
+
+        if lora_query is None and lora_slot is None:
+            return contract_view(contract, graph)
+
+        if not contract.loras:
+            raise ContractError(f"工作流 {contract.name} 未声明任何 LoRA 挂载点")
+
+        if lora_slot is not None:
+            if lora_slot not in contract.loras:
+                available = ", ".join(sorted(contract.loras))
+                raise ContractError(
+                    f"未知的 LoRA 挂载点 {lora_slot!r}，可选: {available}"
+                )
+            target_slots = [lora_slot]
+        else:
+            target_slots = sorted(contract.loras)
+
+        query_text = lora_query if lora_query is not None else "*"
+        definition = await self.client.object_info(LORA_LOADER)
+        remote_names = extract_remote_loras(definition)
+        metadata_map = self.loras.list_all()
+
+        slots_view: dict[str, Any] = {}
+        for slot_name in target_slots:
+            mapping = contract.loras[slot_name]
+            node = graph[mapping.node]
+            slots_view[slot_name] = {
+                "description": mapping.description,
+                "supports_clip": supports_clip(node),
+                "default": read_default_loras(node),
+                **query_slot_loras(
+                    remote_names,
+                    metadata_map,
+                    mapping.allow,
+                    query_text,
+                ),
+            }
+        return {
+            "workflow": contract.name,
+            "query": query_text.strip() or "*",
+            "loras": slots_view,
+        }
 
     async def execute_workflow(
         self,
         event: AstrMessageEvent,
         workflow: str,
         arguments: dict[str, Any] | None = None,
+        loras: dict[str, Any] | None = None,
         deliver: bool = True,
     ) -> str:
         """校验参数、提交执行，并在后台等待与按需交付产物。
@@ -348,6 +417,7 @@ class WorkflowRunner:
             event: 触发本次调用的消息事件。
             workflow: 工作流名称。
             arguments: 模型给出的参数，缺省为空。
+            loras: 可选 LoRA 配置，按挂载点名称映射到 LoRA 列表。
             deliver: 完成后是否自动发送到当前会话。
 
         Returns:
@@ -368,6 +438,7 @@ class WorkflowRunner:
             contract,
             values,
             Attachments.from_event(event),
+            loras=loras,
             deliver=deliver,
         )
 
@@ -377,6 +448,7 @@ class WorkflowRunner:
         contract: ToolContract,
         values: dict[str, Any],
         attachments: Attachments,
+        loras: dict[str, Any] | None = None,
         deliver: bool = True,
     ) -> str:
         """校验参数、准入与并发后提交指定契约执行，并按需后台交付。
@@ -386,6 +458,7 @@ class WorkflowRunner:
             contract: 目标工具契约。
             values: 调用参数字典。
             attachments: 本次调用可用的附件集合。
+            loras: 可选 LoRA 挂载点配置。
             deliver: 完成后是否自动将产物发到当前会话。
 
         Returns:
@@ -403,8 +476,28 @@ class WorkflowRunner:
 
         graph = read_workflow(contract.workflow_path)
         problems = input_target_errors(contract, graph, contract.path.name)
+        problems.extend(lora_target_errors(contract.loras, graph, contract.path.name))
         if problems:
             raise ContractError("\n".join(problems))
+
+        lora_selections: dict[str, list[LoraSpec]] | None = None
+        if loras is not None:
+            remote_names: list[str] | None = None
+            metadata_map = {}
+            if has_non_empty_lora_items(loras):
+                definition = await self.client.object_info(LORA_LOADER)
+                remote_names = extract_remote_loras(definition)
+                metadata_map = self.loras.list_all()
+            try:
+                lora_selections = resolve_lora_selections(
+                    contract.loras,
+                    graph,
+                    loras,
+                    remote_names,
+                    metadata_map,
+                )
+            except ValueError as exc:
+                raise ContractError(str(exc)) from exc
 
         pending_upstreams = await self._validate_task_dependencies(contract, values)
 
@@ -446,12 +539,14 @@ class WorkflowRunner:
                     pending_upstreams,
                     event,
                     deliver,
+                    lora_selections=lora_selections,
                 )
             prompt_id = await self._submit_graph(
                 contract,
                 values,
                 attachments,
                 graph=graph,
+                lora_selections=lora_selections,
             )
             self.tasks.create_task(
                 prompt_id=prompt_id,
@@ -709,10 +804,14 @@ class WorkflowRunner:
         attachments: Attachments,
         graph: dict[str, Any] | None = None,
         pre_uploaded: dict[str, str] | None = None,
+        lora_selections: dict[str, list[LoraSpec]] | None = None,
     ) -> str:
         if graph is None:
             graph = read_workflow(contract.workflow_path)
             problems = input_target_errors(contract, graph, contract.path.name)
+            problems.extend(
+                lora_target_errors(contract.loras, graph, contract.path.name)
+            )
             if problems:
                 raise ContractError("\n".join(problems))
 
@@ -752,6 +851,8 @@ class WorkflowRunner:
             )
 
         apply_arguments(contract, graph, values)
+        if lora_selections is not None:
+            apply_loras(contract.loras, graph, lora_selections)
         logger.info(f"[ComfyUI] 提交工作流 {contract.name}")
 
         prompt_id = await self.client.submit(graph)
@@ -768,6 +869,7 @@ class WorkflowRunner:
         pending_upstreams: list[str],
         event: AstrMessageEvent,
         deliver: bool,
+        lora_selections: dict[str, list[LoraSpec]] | None = None,
     ) -> str:
         job = _ActiveJob(
             task_id=temp_id,
@@ -788,6 +890,7 @@ class WorkflowRunner:
                 event,
                 deliver,
                 job,
+                lora_selections=lora_selections,
             ),
             f"{contract.name}:{temp_id}",
         )
@@ -818,6 +921,7 @@ class WorkflowRunner:
         event: AstrMessageEvent,
         deliver: bool,
         job: _ActiveJob,
+        lora_selections: dict[str, list[LoraSpec]] | None = None,
     ) -> None:
         try:
             for upstream_id in pending_upstreams:
@@ -841,6 +945,7 @@ class WorkflowRunner:
                 values,
                 attachments,
                 pre_uploaded=pre_uploaded,
+                lora_selections=lora_selections,
             )
             self.tasks.bind_prompt_id(temp_id, prompt_id)
             job.prompt_id = prompt_id
