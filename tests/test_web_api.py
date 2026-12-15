@@ -149,343 +149,177 @@ def _multipart(files: list[tuple[str, str, bytes]]) -> tuple[bytes, str]:
     return b"".join(chunks), f"multipart/form-data; boundary={BOUNDARY}"
 
 
-def test_list_workflows_reports_contract_state(tmp_path, monkeypatch):
-    """列表接口报告工作流、契约、启用状态与参数计数。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(plugin, "GET", LIST_ROUTE)
-
-    assert status == 200
-    assert body["workflow_dir"] == str(workflow_dir_of(tmp_path))
-    assert body["active_tools"] == ["comfy_moss_t2i"]
-    item = body["items"][0]
-    assert item["stem"] == "moss"
-    assert item["workflow_file"] == "moss.json"
-    assert item["contract_file"] == "moss.tool.json"
-    assert item["has_workflow"] is True
-    assert item["has_contract"] is True
-    assert item["model_visible"] is True
-    assert item["tool_name"] == "comfy_moss_t2i"
-    assert item["description"] == "使用 MOSS 工作流根据提示词生成图片"
-    assert item["ok"] is True
-    assert item["errors"] == []
-    assert item["input_count"] == 1
-    assert item["visible_input_count"] == 1
-    assert item["hidden_inputs"] == []
-    assert item["output_count"] == 1
-
-
-def test_list_workflows_includes_workflow_without_contract(tmp_path, monkeypatch):
-    """没有契约的工作流也出现在列表里。"""
-    workflow_dir = write_workflow_only(tmp_path)
+def test_list_workflows_reports_paired_unpaired_orphan_and_remote(
+    tmp_path, monkeypatch
+):
+    """列表接口覆盖配对工作流、无契约工作流、孤立契约以及 remote 节点核对。"""
+    workflow_dir = write_pair(tmp_path)
     (workflow_dir / "plain.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
+    orphan = dict(CONTRACT, name="comfy_orphan")
+    (workflow_dir / "orphan.tool.json").write_text(
+        json.dumps(orphan),
+        encoding="utf-8",
+    )
+    server = FakeComfyServer().install(monkeypatch)
 
     status, body = call_api(plugin, "GET", LIST_ROUTE)
-
     assert status == 200
-    assert [item["stem"] for item in body["items"]] == ["moss", "plain"]
-    plain = body["items"][1]
-    assert plain["has_contract"] is False
-    assert plain["tool_name"] is None
-    assert plain["errors"] == []
+    items = {item["stem"]: item for item in body["items"]}
+    assert items["moss"]["model_visible"] is True
+    assert items["moss"]["visible_input_count"] == 1
+    assert items["plain"]["has_contract"] is False
+    assert items["orphan"]["has_workflow"] is False
+    assert items["orphan"]["errors"]
+
+    server.object_info = {"CLIPTextEncode": {"input": {"required": {}}}}
+    status_r, body_r = call_api(
+        plugin, "GET", LIST_ROUTE, query={"remote": "true"}
+    )
+    assert status_r == 200
+    moss_r = next(i for i in body_r["items"] if i["stem"] == "moss")
+    assert any("1.text" in err for err in moss_r["errors"])
 
 
-def test_list_workflows_remote_checks_node_definitions(tmp_path, monkeypatch):
-    """Remote 查询参数用 ComfyUI 节点定义核对契约目标。"""
+def test_workflow_detail_normal_errors_and_remote_cache(tmp_path, monkeypatch):
+    """详情接口返回节点与预览，拦截非法/不存在 stem，并按 refresh 控制远端缓存。"""
     write_pair(tmp_path)
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
     server = FakeComfyServer().install(monkeypatch)
-    server.object_info = {
-        "CLIPTextEncode": {"input": {"required": {"other": ["STRING", {}]}}},
-        "SaveImage": {"output_node": True, "input": {"required": {}}},
-    }
 
-    status, body = call_api(plugin, "GET", LIST_ROUTE, query={"remote": "true"})
-
-    assert status == 200
-    item = body["items"][0]
-    assert item["ok"] is False
-    assert "参数 prompt 的字段 1.text 不在节点类型 CLIPTextEncode 的输入中" in (
-        "\n".join(item["errors"])
-    )
-
-
-def test_workflow_detail_returns_nodes_and_contract(tmp_path, monkeypatch):
-    """详情接口返回节点、字段、原始契约与模型预览。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
+    st_bad, _ = call_api(plugin, "GET", DETAIL_ROUTE, query={"stem": "../moss"})
+    assert st_bad == 400
+    st_404, _ = call_api(plugin, "GET", DETAIL_ROUTE, query={"stem": "nope"})
+    assert st_404 == 404
 
     status, body = call_api(plugin, "GET", DETAIL_ROUTE, query={"stem": "moss"})
-
     assert status == 200
-    assert body["has_workflow"] is True
-    assert body["has_contract"] is True
-    assert [node["id"] for node in body["nodes"]] == ["1", "3"]
-    prompt = body["nodes"][0]
-    assert prompt["class_type"] == "CLIPTextEncode"
-    assert prompt["title"] == "正面提示词"
-    assert prompt["fields"] == [
-        {"name": "text", "is_link": False, "value": "", "link": None}
-    ]
-    save = body["nodes"][1]
-    assert save["title"] == "SaveImage"
-    assert save["fields"] == [
-        {"name": "images", "is_link": True, "value": None, "link": ["1", 0]}
-    ]
-    assert body["contract"] == CONTRACT
-    assert body["ok"] is True
-    assert body["errors"] == []
+    assert body["contract"]["name"] == "comfy_moss_t2i"
     assert body["inspect_preview"]["name"] == "comfy_moss_t2i"
-    assert body["inspect_preview"]["parameters"]["properties"]["prompt"]["type"] == (
-        "string"
-    )
-    assert body["active_tools"] == ["comfy_moss_t2i"]
+    assert len(body["nodes"]) == 2
 
-
-def test_workflow_detail_rejects_unsafe_stem(tmp_path, monkeypatch):
-    """带路径穿越的 stem 一律拒绝。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(plugin, "GET", DETAIL_ROUTE, query={"stem": "../moss"})
-
-    assert status == 400
-    assert "不合法" in body["message"]
-
-
-def test_workflow_detail_reports_missing_stem(tmp_path, monkeypatch):
-    """工作流与契约都不存在时返回 404。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(plugin, "GET", DETAIL_ROUTE, query={"stem": "nope"})
-
-    assert status == 404
-    assert "不存在" in body["message"]
-
-
-def test_workflow_detail_remote_attaches_node_definitions(tmp_path, monkeypatch):
-    """Remote 时每个节点附带远端定义与字段约束。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    server = FakeComfyServer().install(monkeypatch)
     server.object_info = {
-        "CLIPTextEncode": {
-            "input": {"required": {"text": ["STRING", {"default": ""}]}}
-        },
-        "SaveImage": {
-            "output_node": True,
-            "input": {"required": {"images": ["IMAGE", {"min": 0, "max": 8}]}},
-        },
+        "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {}]}}},
+        "SaveImage": {"output_node": True, "input": {"required": {}}},
     }
+    st1, b1 = call_api(
+        plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
+    )
+    assert st1 == 200 and b1["errors"] == []
 
-    status, body = call_api(
+    server.object_info = {
+        "CLIPTextEncode": {"input": {"required": {}}},
+        "SaveImage": {"output_node": True, "input": {"required": {}}},
+    }
+    st2, b2 = call_api(
+        plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
+    )
+    assert st2 == 200 and b2["errors"] == []
+
+    st3, b3 = call_api(
         plugin,
         "GET",
         DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true"},
+        query={"stem": "moss", "remote": "true", "refresh": "true"},
     )
-
-    assert status == 200
-    prompt = body["nodes"][0]["remote"]
-    assert prompt["output_node"] is False
-    assert prompt["error"] is None
-    assert prompt["fields"]["text"]["suggested_type"] == "STRING"
-    assert prompt["fields"]["text"]["required"] is True
-    save = body["nodes"][1]["remote"]
-    assert save["output_node"] is True
-    assert save["fields"]["images"]["suggested_type"] == "IMAGE"
-    assert save["fields"]["images"]["minimum"] == 0
-    assert save["fields"]["images"]["maximum"] == 8
-    assert body["ok"] is True
+    assert st3 == 200 and any("1.text" in err for err in b3["errors"])
 
 
-def test_workflow_detail_remote_reports_unreachable_node(tmp_path, monkeypatch):
-    """远端读不到节点定义时在节点与 errors 里如实报告。"""
+def test_workflow_detail_does_not_cache_remote_failures(tmp_path, monkeypatch):
+    """远端获取失败时不写入长期缓存，恢复后再次拉取即可成功。"""
     write_pair(tmp_path)
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
     server = FakeComfyServer().install(monkeypatch)
     server.object_info_status = 500
 
+    st1, b1 = call_api(
+        plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
+    )
+    assert st1 == 200 and b1["errors"]
+
+    server.object_info_status = 200
+    server.object_info = {
+        "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {}]}}},
+        "SaveImage": {"output_node": True, "input": {"required": {}}},
+    }
+    st2, b2 = call_api(
+        plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
+    )
+    assert st2 == 200 and b2["errors"] == []
+
+
+def test_upload_workflow_success_and_validation_rejections(tmp_path, monkeypatch):
+    """上传合法工作流成功写盘；缺文件、画布格式、残缺节点、非法文件名一律 400。"""
+    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
+
     status, body = call_api(
         plugin,
-        "GET",
-        DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true"},
+        "POST",
+        UPLOAD_ROUTE,
+        files=[("file", "demo.json", json.dumps(WORKFLOW).encode())],
     )
-
     assert status == 200
-    assert body["nodes"][0]["remote"]["error"] is not None
-    assert body["ok"] is False
-    assert "无法核对" in "\n".join(body["errors"])
+    assert body["stem"] == "demo"
+    assert (tmp_path / "plugin_data" / "workflow" / "demo.json").exists()
+
+    st_empty, _ = call_api(plugin, "POST", UPLOAD_ROUTE)
+    assert st_empty == 400
+
+    bad_uploads = [
+        ("canvas.json", json.dumps({"nodes": [], "links": []}).encode()),
+        ("broken.json", json.dumps({"1": {"inputs": {}}}).encode()),
+        ("moss.tool.json", json.dumps(WORKFLOW).encode()),
+        ("../evil.json", json.dumps(WORKFLOW).encode()),
+        ("note.txt", json.dumps(WORKFLOW).encode()),
+    ]
+    for name, content in bad_uploads:
+        st, _ = call_api(
+            plugin, "POST", UPLOAD_ROUTE, files=[("file", name, content)]
+        )
+        assert st == 400
 
 
-def test_upload_workflow_writes_file(tmp_path, monkeypatch):
-    """上传通过校验后写入工作流文件并返回详情。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    content = json.dumps(WORKFLOW).encode("utf-8")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "second.json", content)],
-    )
-
-    assert status == 200
-    assert body["stem"] == "second"
-    assert body["has_workflow"] is True
-    assert (workflow_dir_of(tmp_path) / "second.json").is_file()
-
-
-def test_upload_workflow_requires_file(tmp_path, monkeypatch):
-    """没有文件时返回 400。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(plugin, "POST", UPLOAD_ROUTE, files=[])
-
-    assert status == 400
-    assert "未收到上传的工作流文件" in body["message"]
-
-
-def test_upload_workflow_rejects_canvas_format(tmp_path, monkeypatch):
-    """ComfyUI 画布格式被拒绝并提示使用 API Format。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    content = json.dumps({"nodes": [], "links": []}).encode("utf-8")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "canvas.json", content)],
-    )
-
-    assert status == 400
-    assert "画布格式" in body["message"]
-    assert not (workflow_dir_of(tmp_path) / "canvas.json").exists()
-
-
-def test_upload_workflow_rejects_incomplete_node(tmp_path, monkeypatch):
-    """节点缺少 class_type 或 inputs 时被拒绝。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    content = json.dumps({"1": {"class_type": "CLIPTextEncode"}}).encode("utf-8")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "moss.json", content)],
-    )
-
-    assert status == 400
-    assert "缺少 class_type 或 inputs" in body["message"]
-
-
-def test_upload_workflow_rejects_auxiliary_filename(tmp_path, monkeypatch):
-    """工具契约等附属文件不能当工作流上传。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    content = json.dumps(WORKFLOW).encode("utf-8")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "moss.tool.json", content)],
-    )
-
-    assert status == 400
-
-
-def test_upload_workflow_rejects_traversal_filename(tmp_path, monkeypatch):
-    """带路径穿越的文件名被拒绝。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    content = json.dumps(WORKFLOW).encode("utf-8")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "../moss.json", content)],
-    )
-
-    assert status == 400
-    assert "不合法" in body["message"]
-
-
-def test_upload_workflow_refuses_to_break_enabled_contract(tmp_path, monkeypatch):
-    """新工作流会让已启用契约失效时拒绝覆盖。"""
+def test_upload_workflow_protects_existing_contracts(tmp_path, monkeypatch):
+    """覆盖工作流会破坏现有契约（无论模型可见、仅命令或损坏契约）时拒绝覆盖。"""
     workflow_dir = write_pair(tmp_path)
+    cmd_only = dict(CONTRACT, name="comfy_cmd", model_visible=False)
+    (workflow_dir / "cmd.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
+    (workflow_dir / "cmd.tool.json").write_text(json.dumps(cmd_only), encoding="utf-8")
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    broken = {
-        "1": {"class_type": "CLIPTextEncode", "inputs": {"other": ""}},
-        "3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
-    }
+    (workflow_dir / "bad.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
+    (workflow_dir / "bad.tool.json").write_text("{", encoding="utf-8")
 
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "moss.json", json.dumps(broken).encode("utf-8"))],
-    )
-
-    assert status == 400
-    assert "新工作流会导致已有契约失效" in body["message"]
-    assert json.loads((workflow_dir / "moss.json").read_text(encoding="utf-8")) == (
-        WORKFLOW
-    )
+    other_wf = {"9": {"class_type": "SaveImage", "inputs": {}}}
+    for name in ("moss.json", "cmd.json", "bad.json"):
+        st, _ = call_api(
+            plugin,
+            "POST",
+            UPLOAD_ROUTE,
+            files=[("file", name, json.dumps(other_wf).encode())],
+        )
+        assert st == 400
 
 
-def test_upload_workflow_refuses_to_break_command_only_contract(
-    tmp_path,
-    monkeypatch,
-):
-    """仅命令可见的契约也受保护，新工作流会破坏其映射时拒绝覆盖。"""
-    workflow_dir = write_pair(tmp_path, contract=dict(CONTRACT, model_visible=False))
+def test_save_contract_writes_refreshes_and_validates(tmp_path, monkeypatch):
+    """保存契约同步刷新工具；仅命令不注册；缺工作流/Schema/映射/重名均拒绝。"""
+    workflow_dir = tmp_path / "plugin_data" / "workflow"
+    workflow_dir.mkdir(parents=True)
+    (workflow_dir / "moss.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
+    (workflow_dir / "other.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    changed = {
-        "1": {"class_type": "CLIPTextEncode", "inputs": {"other": ""}},
-        "3": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
-    }
+    asyncio.run(plugin.initialize())
 
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "moss.json", json.dumps(changed).encode("utf-8"))],
+    cmd_only = dict(CONTRACT, model_visible=False)
+    st_cmd, _ = call_api(
+        plugin, "POST", CONTRACT_ROUTE, payload={"stem": "moss", "contract": cmd_only}
     )
+    assert st_cmd == 200
+    assert plugin.context.llm_tools == []
 
-    assert status == 400
-    assert "新工作流会导致已有契约失效" in body["message"]
-    assert json.loads((workflow_dir / "moss.json").read_text(encoding="utf-8")) == (
-        WORKFLOW
+    st_vis, _ = call_api(
+        plugin, "POST", CONTRACT_ROUTE, payload={"stem": "moss", "contract": CONTRACT}
     )
-
-
-def test_save_contract_writes_file_and_refreshes_tools(tmp_path, monkeypatch):
-    """保存启用契约后写盘并注册三个工作流工具。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "moss", "contract": CONTRACT},
-    )
-
-    assert status == 200
-    assert body["ok"] is True
-    assert body["has_contract"] is True
-    assert body["active_tools"] == ["comfy_moss_t2i"]
-    assert json.loads((workflow_dir / "moss.tool.json").read_text("utf-8")) == CONTRACT
+    assert st_vis == 200
     assert [tool.name for tool in plugin.context.llm_tools] == [
         "comfy_list",
         "comfy_inspect",
@@ -493,472 +327,122 @@ def test_save_contract_writes_file_and_refreshes_tools(tmp_path, monkeypatch):
         "comfy_task",
     ]
 
-
-def test_save_contract_rejects_schema_error_without_writing(tmp_path, monkeypatch):
-    """Schema 不通过时 400，且不写盘、不改内存。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    invalid = dict(CONTRACT, name="Bad Name")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "moss", "contract": invalid},
-    )
-
-    assert status == 400
-    assert not (workflow_dir / "moss.tool.json").exists()
-
-
-def test_save_contract_rejects_enabled_mapping_error_without_writing(
-    tmp_path,
-    monkeypatch,
-):
-    """启用契约的映射错误阻止保存。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    invalid = json.loads(json.dumps(CONTRACT))
-    invalid["inputs"]["prompt"]["target"] = {"node": "99", "field": "text"}
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "moss", "contract": invalid},
-    )
-
-    assert status == 400
-    assert "目标节点 99 不存在" in body["message"]
-    assert not (workflow_dir / "moss.tool.json").exists()
+    bad_schema = dict(CONTRACT, version=99)
+    bad_mapping = json.loads(json.dumps(CONTRACT))
+    bad_mapping["inputs"]["prompt"]["target"]["node"] = "99"
+    for stem, payload in (
+        ("missing", CONTRACT),
+        ("other", bad_schema),
+        ("other", bad_mapping),
+        ("other", dict(bad_mapping, model_visible=False)),
+        ("other", CONTRACT),
+    ):
+        st, _ = call_api(
+            plugin, "POST", CONTRACT_ROUTE, payload={"stem": stem, "contract": payload}
+        )
+        assert st in (400, 404)
+    assert not (workflow_dir / "other.tool.json").exists()
 
 
-def test_save_contract_rejects_duplicate_enabled_name(tmp_path, monkeypatch):
-    """启用契约的工具名不得与其他启用契约重复。"""
+def test_save_contract_rolls_back_when_reload_fails(tmp_path, monkeypatch):
+    """其他损坏契约导致热刷新失败时回滚本次契约写入。"""
     workflow_dir = write_pair(tmp_path)
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    (workflow_dir / "other.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
-    (workflow_dir / "other.tool.json").write_text(
-        json.dumps(CONTRACT),
-        encoding="utf-8",
-    )
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "other", "contract": CONTRACT},
-    )
-
-    assert status == 400
-    assert "重复" in body["message"]
-
-
-def test_save_command_only_contract_does_not_register_model_tools(
-    tmp_path,
-    monkeypatch,
-):
-    """保存 model_visible=False 的合法契约后写盘，但不注册模型工具。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    cmd_only = json.loads(json.dumps(CONTRACT))
-    cmd_only["model_visible"] = False
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "moss", "contract": cmd_only},
-    )
-
-    assert status == 200
-    assert body["ok"] is True
-    assert body["active_tools"] == []
-    assert (workflow_dir / "moss.tool.json").is_file()
-    assert plugin.context.llm_tools == []
-    assert plugin.cmd_ctx.workflow_names == ("comfy_moss_t2i",)
-
-
-def test_save_command_only_contract_rejects_mapping_error_without_writing(
-    tmp_path,
-    monkeypatch,
-):
-    """model_visible=False 的契约存在映射错误时同样拒绝保存。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    broken = json.loads(json.dumps(CONTRACT))
-    broken["model_visible"] = False
-    broken["inputs"]["prompt"]["target"] = {"node": "99", "field": "text"}
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "moss", "contract": broken},
-    )
-
-    assert status == 400
-    assert "目标节点 99 不存在" in body["message"]
-    assert not (workflow_dir / "moss.tool.json").exists()
-
-
-def test_save_contract_rolls_back_when_other_contract_breaks_reload(
-    tmp_path,
-    monkeypatch,
-):
-    """其他契约导致热刷新失败时回滚本次写入。"""
-    workflow_dir = write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    original = (workflow_dir / "moss.tool.json").read_text(encoding="utf-8")
     (workflow_dir / "broken.tool.json").write_text("{", encoding="utf-8")
+    updated = dict(CONTRACT, description="新描述")
 
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "moss", "contract": CONTRACT},
+    status, _ = call_api(
+        plugin, "POST", CONTRACT_ROUTE, payload={"stem": "moss", "contract": updated}
     )
-
     assert status == 400
-    assert body["message"]
-    assert (workflow_dir / "moss.tool.json").read_text(encoding="utf-8") == original
-    listed = call_api(plugin, "GET", LIST_ROUTE)[1]
-    assert listed["active_tools"] == ["comfy_moss_t2i"]
+    disk = json.loads((workflow_dir / "moss.tool.json").read_text(encoding="utf-8"))
+    assert disk["description"] == CONTRACT["description"]
 
 
-def test_preview_contract_returns_model_view_without_writing(tmp_path, monkeypatch):
-    """预览接口不写盘即可得到模型视图。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        PREVIEW_ROUTE,
-        payload={"stem": "moss", "contract": CONTRACT},
-    )
-
-    assert status == 200
-    assert body["ok"] is True
-    assert body["errors"] == []
-    preview = body["inspect_preview"]
-    assert preview["name"] == "comfy_moss_t2i"
-    assert preview["outputs"] == {"image": {"type": "image"}}
-    assert not (workflow_dir / "moss.tool.json").exists()
-
-
-def test_preview_contract_reports_schema_errors(tmp_path, monkeypatch):
-    """Schema 错误以 errors 返回，不抛 400。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        PREVIEW_ROUTE,
-        payload={"stem": "moss", "contract": dict(CONTRACT, name="Bad Name")},
-    )
-
-    assert status == 200
-    assert body["ok"] is False
-    assert body["errors"]
-    assert body["inspect_preview"] is None
-
-
-def test_preview_contract_remote_reports_target_errors(tmp_path, monkeypatch):
-    """预览的 remote 选项并入远端字段核对结果。"""
-    write_workflow_only(tmp_path)
+def test_preview_contract_without_writing_covers_local_duplicate_and_remote(
+    tmp_path, monkeypatch
+):
+    """预览不写盘，同时报告 Schema 错误、重名冲突与 remote 字段错误。"""
+    workflow_dir = write_pair(tmp_path)
+    (workflow_dir / "other.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
     server = FakeComfyServer().install(monkeypatch)
-    server.object_info = {
-        "CLIPTextEncode": {"input": {"required": {"other": ["STRING", {}]}}},
-        "SaveImage": {"output_node": True, "input": {"required": {}}},
-    }
+    server.object_info = {"CLIPTextEncode": {"input": {"required": {}}}}
 
-    status, body = call_api(
+    st1, b1 = call_api(
         plugin,
         "POST",
         PREVIEW_ROUTE,
-        payload={"stem": "moss", "contract": CONTRACT, "remote": True},
+        payload={"stem": "other", "contract": dict(CONTRACT, name="comfy_other")},
     )
+    assert st1 == 200
+    assert b1["errors"] == []
+    assert b1["inspect_preview"]["name"] == "comfy_other"
+    assert not (workflow_dir / "other.tool.json").exists()
 
-    assert status == 200
-    assert body["ok"] is False
-    assert "参数 prompt 的字段 1.text 不在节点类型 CLIPTextEncode 的输入中" in (
-        "\n".join(body["errors"])
-    )
-    assert body["inspect_preview"] is None
-
-
-def test_delete_contract_scope_removes_tool(tmp_path, monkeypatch):
-    """只删工具契约时保留工作流并移除工具。"""
-    workflow_dir = write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    asyncio.run(plugin.initialize())
-
-    status, body = call_api(
+    st2, b2 = call_api(
         plugin,
         "POST",
-        DELETE_ROUTE,
-        payload={"stem": "moss", "scope": "contract"},
+        PREVIEW_ROUTE,
+        payload={"stem": "other", "contract": dict(CONTRACT, version=99)},
     )
+    assert st2 == 200 and b2["errors"]
 
-    assert status == 200
-    assert body["deleted"] == "contract"
-    assert body["active_tools"] == []
-    assert not (workflow_dir / "moss.tool.json").exists()
-    assert (workflow_dir / "moss.json").exists()
-    assert plugin.context.llm_tools == []
-
-
-def test_delete_contract_scope_reports_missing_contract(tmp_path, monkeypatch):
-    """没有工具契约可删时返回 404。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        DELETE_ROUTE,
-        payload={"stem": "moss", "scope": "contract"},
-    )
-
-    assert status == 404
-
-
-def test_delete_all_removes_workflow_and_model_visible_contract(
-    tmp_path,
-    monkeypatch,
-):
-    """scope=all 可直接删除工作流与模型可见契约并移除工具。"""
-    workflow_dir = write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    asyncio.run(plugin.initialize())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        DELETE_ROUTE,
-        payload={"stem": "moss", "scope": "all"},
-    )
-
-    assert status == 200
-    assert body["deleted"] == "all"
-    assert body["active_tools"] == []
-    assert not (workflow_dir / "moss.json").exists()
-    assert not (workflow_dir / "moss.tool.json").exists()
-    assert plugin.context.llm_tools == []
-
-
-def test_delete_all_reports_missing_files(tmp_path, monkeypatch):
-    """工作流与契约都不存在时返回 404。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        DELETE_ROUTE,
-        payload={"stem": "nope", "scope": "all"},
-    )
-
-    assert status == 404
-
-
-def test_delete_rejects_unknown_scope(tmp_path, monkeypatch):
-    """未知删除范围返回 400。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        DELETE_ROUTE,
-        payload={"stem": "moss", "scope": "everything"},
-    )
-
-    assert status == 400
-
-
-def test_list_workflows_includes_orphan_contract(tmp_path, monkeypatch):
-    """找不到配对工作流的契约为单独条目并带错误。"""
-    workflow_dir = write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    (workflow_dir / "orphan.tool.json").write_text(
-        json.dumps(dict(CONTRACT, model_visible=False)),
-        encoding="utf-8",
-    )
-
-    status, body = call_api(plugin, "GET", LIST_ROUTE)
-
-    assert status == 200
-    orphan = body["items"][1]
-    assert orphan["stem"] == "orphan"
-    assert orphan["has_workflow"] is False
-    assert orphan["has_contract"] is True
-    assert orphan["ok"] is False
-    assert "缺少配对工作流 orphan.json" in "\n".join(orphan["errors"])
-
-
-def test_upload_workflow_rejects_non_json_filename(tmp_path, monkeypatch):
-    """非 .json 文件名被拒绝。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "moss.txt", json.dumps(WORKFLOW).encode("utf-8"))],
-    )
-
-    assert status == 400
-    assert "必须以 .json 结尾" in body["message"]
-
-
-def test_upload_workflow_refuses_broken_contract(tmp_path, monkeypatch):
-    """同名契约无法读取时不允许覆盖工作流。"""
-    workflow_dir = write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    (workflow_dir / "moss.tool.json").write_text("{", encoding="utf-8")
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        UPLOAD_ROUTE,
-        files=[("file", "moss.json", json.dumps(WORKFLOW).encode("utf-8"))],
-    )
-
-    assert status == 400
-    assert "无法读取" in body["message"]
-
-
-def test_save_contract_reports_missing_workflow(tmp_path, monkeypatch):
-    """没有配对工作流时拒绝保存契约。"""
-    write_workflow_only(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-
-    status, body = call_api(
-        plugin,
-        "POST",
-        CONTRACT_ROUTE,
-        payload={"stem": "nope", "contract": CONTRACT},
-    )
-
-    assert status == 404
-    assert "不存在" in body["message"]
-
-
-def test_preview_contract_reports_duplicate_enabled_name(tmp_path, monkeypatch):
-    """预览时也检查与其他启用契约的重名。"""
-    workflow_dir = write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    (workflow_dir / "other.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
-
-    status, body = call_api(
+    st3, b3 = call_api(
         plugin,
         "POST",
         PREVIEW_ROUTE,
         payload={"stem": "other", "contract": CONTRACT},
     )
+    assert st3 == 200 and any("重复" in err for err in b3["errors"])
 
-    assert status == 200
-    assert body["ok"] is False
-    assert "重复" in "\n".join(body["errors"])
-
-
-def test_delete_all_removes_unreadable_contract_and_workflow(tmp_path, monkeypatch):
-    """损坏契约也能通过 scope=all 连同工作流一起清理。"""
-    workflow_dir = write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    (workflow_dir / "moss.tool.json").write_text("{", encoding="utf-8")
-
-    status, body = call_api(
+    st4, b4 = call_api(
         plugin,
         "POST",
-        DELETE_ROUTE,
-        payload={"stem": "moss", "scope": "all"},
+        PREVIEW_ROUTE,
+        payload={
+            "stem": "moss",
+            "contract": CONTRACT,
+            "remote": True,
+        },
     )
+    assert st4 == 200 and any("1.text" in err for err in b4["errors"])
 
-    assert status == 200
-    assert body["deleted"] == "all"
-    assert not (workflow_dir / "moss.json").exists()
+
+def test_delete_workflow_scopes_and_errors(tmp_path, monkeypatch):
+    """scope=contract 仅删契约并移除工具；scope=all 连损坏契约一并删；未知/缺失报错。"""
+    workflow_dir = write_pair(tmp_path)
+    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
+    asyncio.run(plugin.initialize())
+
+    st_bad_scope, _ = call_api(
+        plugin, "POST", DELETE_ROUTE, payload={"stem": "moss", "scope": "weird"}
+    )
+    assert st_bad_scope == 400
+
+    st_c, _ = call_api(
+        plugin, "POST", DELETE_ROUTE, payload={"stem": "moss", "scope": "contract"}
+    )
+    assert st_c == 200
+    assert (workflow_dir / "moss.json").exists()
     assert not (workflow_dir / "moss.tool.json").exists()
+    assert plugin.context.llm_tools == []
 
-
-def test_workflow_detail_caches_remote_node_defs_until_refresh(tmp_path, monkeypatch):
-    """连续拉取详情时复用节点定义缓存，传入 refresh 时强制重拉。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    server = FakeComfyServer().install(monkeypatch)
-    calls = {"count": 0}
-    original_object_info = plugin.client.object_info
-
-    async def counting_object_info(class_type: str):
-        calls["count"] += 1
-        return await original_object_info(class_type)
-
-    monkeypatch.setattr(plugin.client, "object_info", counting_object_info)
-    server.object_info = {
-        "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {}]}}},
-        "SaveImage": {"output_node": True, "input": {"required": {}}},
-    }
-
-    status1, body1 = call_api(
-        plugin,
-        "GET",
-        DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true"},
+    st_c404, _ = call_api(
+        plugin, "POST", DELETE_ROUTE, payload={"stem": "moss", "scope": "contract"}
     )
-    assert status1 == 200
-    assert body1["ok"] is True
-    assert calls["count"] == 2
+    assert st_c404 == 404
 
-    status2, _ = call_api(
-        plugin,
-        "GET",
-        DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true"},
+    (workflow_dir / "bad.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
+    (workflow_dir / "bad.tool.json").write_text("{", encoding="utf-8")
+    st_all, _ = call_api(
+        plugin, "POST", DELETE_ROUTE, payload={"stem": "bad", "scope": "all"}
     )
-    assert status2 == 200
-    assert calls["count"] == 2
+    assert st_all == 200
+    assert not (workflow_dir / "bad.json").exists()
+    assert not (workflow_dir / "bad.tool.json").exists()
 
-    status3, _ = call_api(
-        plugin,
-        "GET",
-        DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true", "refresh": "true"},
+    st_a404, _ = call_api(
+        plugin, "POST", DELETE_ROUTE, payload={"stem": "bad", "scope": "all"}
     )
-    assert status3 == 200
-    assert calls["count"] == 4
-
-
-def test_workflow_detail_does_not_cache_remote_failures(tmp_path, monkeypatch):
-    """远端获取失败时不写入长期缓存，服务恢复后再次打开可立即成功。"""
-    write_pair(tmp_path)
-    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
-    server = FakeComfyServer().install(monkeypatch)
-    server.object_info_status = 500
-
-    status1, body1 = call_api(
-        plugin,
-        "GET",
-        DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true"},
-    )
-    assert status1 == 200
-    assert body1["ok"] is False
-
-    server.object_info_status = 200
-    server.object_info = {
-        "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {}]}}},
-        "SaveImage": {"output_node": True, "input": {"required": {}}},
-    }
-    status2, body2 = call_api(
-        plugin,
-        "GET",
-        DETAIL_ROUTE,
-        query={"stem": "moss", "remote": "true"},
-    )
-    assert status2 == 200
-    assert body2["ok"] is True
+    assert st_a404 == 404

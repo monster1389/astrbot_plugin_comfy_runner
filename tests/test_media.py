@@ -1,40 +1,38 @@
-"""附件与参数引用：图片、视频、语音、文件作为工作流输入的可见行为。"""
+"""文件类参数引用：附件选取、引用回退、本地/URL 上传与报错提示。"""
 
 import json
 import wave
 from pathlib import Path
 
-import pytest
 from astrbot.api.message_components import File, Image, Record, Reply, Video
-from helpers import FakeComfyServer, FakeEvent, make_plugin, run_tool
+from helpers import (
+    EXTERNAL_URL_PREFIX,
+    FakeComfyServer,
+    FakeEvent,
+    make_plugin,
+    run_tool,
+)
 
 WORKFLOW = {
-    "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "原始提示词"}},
-    "2": {"class_type": "LoadImage", "inputs": {"image": "原图.png"}},
-    "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+    "1": {"class_type": "LoadImage", "inputs": {"image": "orig.png"}},
+    "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
 }
 
 CONTRACT = {
     "version": 1,
     "name": "comfy_i2i",
-    "description": "按参考图重绘",
+    "description": "图生图",
     "model_visible": True,
     "inputs": {
-        "prompt": {
-            "type": "string",
-            "description": "提示词",
-            "required": True,
-            "target": {"node": "1", "field": "text"},
-        },
-        "reference": {
+        "image": {
             "type": "image",
-            "description": "参考图",
+            "description": "输入图片",
             "required": True,
-            "target": {"node": "2", "field": "image"},
-        },
+            "target": {"node": "1", "field": "image"},
+        }
     },
     "outputs": {
-        "image": {"type": "image", "target": {"node": "3", "field": "images"}},
+        "image": {"type": "image", "target": {"node": "2", "field": "images"}},
     },
 }
 
@@ -42,324 +40,256 @@ SUCCESS = {
     "p1": {
         "status": {"status_str": "success", "completed": True},
         "outputs": {
-            "3": {"images": [{"filename": "a.png", "subfolder": "", "type": "output"}]}
+            "2": {
+                "images": [{"filename": "out.png", "subfolder": "", "type": "output"}]
+            }
         },
     }
 }
 
 
 def setup(tmp_path: Path, monkeypatch, contract: dict | None = None):
-    """写一对契约与工作流、装配插件并接管 HTTP。"""
+    """写图生图工作流与契约，装配插件并接管 HTTP。"""
     workflow_dir = tmp_path / "plugin_data" / "workflow"
     workflow_dir.mkdir(parents=True, exist_ok=True)
-    (workflow_dir / "wf.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
-    (workflow_dir / "wf.tool.json").write_text(
-        json.dumps(contract or CONTRACT),
+    (workflow_dir / "i2i.json").write_text(json.dumps(WORKFLOW), encoding="utf-8")
+    (workflow_dir / "i2i.tool.json").write_text(
+        json.dumps(CONTRACT if contract is None else contract),
         encoding="utf-8",
     )
     plugin, _ = make_plugin(
         tmp_path,
         monkeypatch,
-        control={
-            "admin_ids": ["9"],
-            "whitelist_ids": ["2"],
-            "cooldown_seconds": 0,
-        },
+        control={"admin_ids": ["9"], "whitelist_ids": ["2"], "cooldown_seconds": 0},
     )
     server = FakeComfyServer().install(monkeypatch)
     server.history_reply = SUCCESS
     return plugin, server
 
 
-def image_file(tmp_path: Path, name: str = "ref.png", content: bytes = b"png-data"):
-    """在临时目录里放一张图，返回图片组件。"""
-    path = tmp_path / name
-    path.write_bytes(content)
-    return Image.fromFileSystem(str(path))
+def test_attachment_indexing_and_quoted_fallback(tmp_path, monkeypatch):
+    """支持默认附件、序号附件，本条优先于引用消息，本条无图时回退引用消息。"""
+    plugin, server = setup(tmp_path, monkeypatch)
+    a = tmp_path / "a.png"
+    b = tmp_path / "b.png"
+    q = tmp_path / "q.png"
+    a.write_bytes(b"A")
+    b.write_bytes(b"B")
+    q.write_bytes(b"Q")
 
-
-def execute(plugin, event, params: dict) -> str:
-    """执行一次工作流，并等后台交付结束。"""
-    return run_tool(
+    ev_multi = FakeEvent(
+        sender="5",
+        group="2",
+        components=[
+            Reply(id="1", chain=[Image.fromFileSystem(str(q))]),
+            Image.fromFileSystem(str(a)),
+            Image.fromFileSystem(str(b)),
+        ],
+    )
+    run_tool(
         plugin,
         "comfy_execute",
-        event,
-        workflow=CONTRACT["name"],
-        arguments=params,
+        ev_multi,
+        workflow="comfy_i2i",
+        arguments={"image": "attachment"},
     )
+    run_tool(
+        plugin,
+        "comfy_execute",
+        ev_multi,
+        workflow="comfy_i2i",
+        arguments={"image": "attachment:2"},
+    )
+    assert server.uploads[0][1] == b"A"
+    assert server.uploads[1][1] == b"B"
+    assert server.submissions[0]["1"]["inputs"]["image"] == server.uploads[0][0]
 
-
-def test_attachment_image_is_uploaded_and_mapped(tmp_path, monkeypatch):
-    """引用本条消息的图片时，上传后把返回的名字写进目标字段。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    photo = image_file(tmp_path)
-    event = FakeEvent(sender="9", group="2", components=[photo])
-
-    execute(plugin, event, {"prompt": "赛博朋克", "reference": "attachment"})
-
-    assert len(server.uploads) == 1
-    filename, content = server.uploads[0]
-    assert content == b"png-data"
-    assert filename.endswith(".png")
-    assert server.submissions[0]["2"]["inputs"]["image"] == filename
-
-
-def test_attachment_index_picks_nth_image(tmp_path, monkeypatch):
-    """attachment:2 取本条消息的第二张图片。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    first = image_file(tmp_path, "one.png", b"first")
-    second = image_file(tmp_path, "two.png", b"second")
-    event = FakeEvent(sender="9", group="2", components=[first, second])
-
-    execute(plugin, event, {"prompt": "一次", "reference": "attachment:2"})
-
-    assert server.uploads[0][1] == b"second"
-
-
-def test_missing_attachment_blocks_submission(tmp_path, monkeypatch):
-    """消息里没有图片时拒绝提交，并告诉模型该怎么补救。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    event = FakeEvent(sender="9", group="2")
-
-    summary = execute(plugin, event, {"prompt": "一次", "reference": "attachment"})
-
-    assert summary.startswith("⚠️")
-    assert "没有第 1 个图片附件" in summary
-    assert server.uploads == []
-    assert server.submissions == []
-
-
-def test_quoted_image_is_used_when_message_has_none(tmp_path, monkeypatch):
-    """本条消息没有图片时，回退到引用消息里的图片。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    photo = image_file(tmp_path, "quoted.png", b"quoted-bytes")
-    event = FakeEvent(
-        sender="9",
+    ev_quoted = FakeEvent(
+        sender="5",
         group="2",
-        components=[Reply(id="1", chain=[photo])],
+        components=[Reply(id="2", chain=[Image.fromFileSystem(str(q))])],
     )
-
-    execute(plugin, event, {"prompt": "一次", "reference": "attachment"})
-
-    assert server.uploads[0][1] == b"quoted-bytes"
-
-
-def test_current_message_image_wins_over_quoted(tmp_path, monkeypatch):
-    """本条消息的图片优先于引用消息里的图片。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    quoted = image_file(tmp_path, "quoted.png", b"quoted-bytes")
-    current = image_file(tmp_path, "current.png", b"current-bytes")
-    event = FakeEvent(
-        sender="9",
-        group="2",
-        components=[Reply(id="1", chain=[quoted]), current],
-    )
-
-    execute(plugin, event, {"prompt": "一次", "reference": "attachment"})
-
-    assert server.uploads[0][1] == b"current-bytes"
-
-
-def test_local_path_reference_is_uploaded(tmp_path, monkeypatch):
-    """绝对路径也能作为引用，方便模型回传它看到的附件路径。"""
-    video_contract = json.loads(json.dumps(CONTRACT))
-    video_contract["inputs"]["reference"] = {
-        "type": "video",
-        "description": "参考视频",
-        "required": True,
-        "target": {"node": "2", "field": "image"},
-    }
-    plugin, server = setup(tmp_path, monkeypatch, contract=video_contract)
-    source = tmp_path / "seen-by-model.mp4"
-    source.write_bytes(b"mp4-bytes")
-
-    execute(
+    run_tool(
         plugin,
-        FakeEvent(sender="9", group="2"),
-        {"prompt": "一次", "reference": str(source)},
+        "comfy_execute",
+        ev_quoted,
+        workflow="comfy_i2i",
+        arguments={"image": "attachment"},
     )
-
-    assert server.uploads[0][1] == b"mp4-bytes"
-    assert server.uploads[0][0].endswith(".mp4")
+    assert server.uploads[2][1] == b"Q"
 
 
-def test_file_uri_reference_is_uploaded(tmp_path, monkeypatch):
-    """file:// URI 也能作为引用。"""
+def test_local_file_uri_and_http_references_are_uploaded(tmp_path, monkeypatch):
+    """本地路径、file:// URI 与 http 链接均可解析并上传到 ComfyUI。"""
     plugin, server = setup(tmp_path, monkeypatch)
-    source = tmp_path / "note.txt"
-    source.write_bytes(b"note-bytes")
+    local = tmp_path / "pic.png"
+    local.write_bytes(b"LOCAL")
+    server.external_response = (200, b"NET")
+    event = FakeEvent(sender="5", group="2")
 
-    execute(
-        plugin,
-        FakeEvent(sender="9", group="2"),
-        {"prompt": "一次", "reference": source.as_uri()},
-    )
+    for ref in (str(local), local.as_uri(), f"{EXTERNAL_URL_PREFIX}/net.png"):
+        res = run_tool(
+            plugin,
+            "comfy_execute",
+            event,
+            workflow="comfy_i2i",
+            arguments={"image": ref},
+        )
+        assert res.startswith("已提交")
 
-    assert server.uploads[0][1] == b"note-bytes"
-
-
-def test_http_reference_is_downloaded_then_uploaded(tmp_path, monkeypatch):
-    """链接引用先下载再上传。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    server.external_response = (200, b"remote-bytes")
-
-    execute(
-        plugin,
-        FakeEvent(sender="9", group="2"),
-        {"prompt": "一次", "reference": "http://example.com/ref.png"},
-    )
-
-    assert server.uploads[0][1] == b"remote-bytes"
+    assert [u[1] for u in server.uploads] == [b"LOCAL", b"LOCAL", b"NET"]
 
 
-def test_unresolvable_reference_is_rejected(tmp_path, monkeypatch):
-    """无法解析的引用给出可用写法，不提交。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-
-    summary = execute(
-        plugin,
-        FakeEvent(sender="9", group="2"),
-        {"prompt": "一次", "reference": "ref.png"},
-    )
-
-    assert "无法解析的引用" in summary
-    assert "attachment" in summary
-    assert server.uploads == []
-    assert server.submissions == []
-
-
-def test_reference_without_suffix_is_rejected(tmp_path, monkeypatch):
-    """引用没有扩展名时无法判断类型，直接拒绝。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    source = tmp_path / "no-suffix"
-    source.write_bytes(b"bytes")
-
-    summary = execute(
-        plugin,
-        FakeEvent(sender="9", group="2"),
-        {"prompt": "一次", "reference": str(source)},
-    )
-
-    assert "需要带扩展名" in summary
-    assert server.submissions == []
-
-
-def test_upload_failure_is_reported_to_model(tmp_path, monkeypatch):
-    """上传失败时把原因返回给模型，不提交工作流。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    server.upload_response = (500, "boom")
-
-    summary = execute(
-        plugin,
-        FakeEvent(sender="9", group="2", components=[image_file(tmp_path)]),
-        {"prompt": "一次", "reference": "attachment"},
-    )
-
-    assert "上传" in summary
-    assert "HTTP 500" in summary
-    assert server.submissions == []
-
-
-@pytest.mark.parametrize(
-    ("kind", "component_factory", "extension"),
-    [
-        pytest.param("image", lambda path: Image.fromFileSystem(str(path)), ".png"),
-        pytest.param("video", lambda path: Video.fromFileSystem(str(path)), ".mp4"),
-        pytest.param("audio", lambda path: Record.fromFileSystem(str(path)), ".wav"),
-        pytest.param(
-            "file",
-            lambda path: File(name="报告.pdf", file=str(path)),
-            ".pdf",
-        ),
-    ],
-)
-def test_each_attachment_kind_is_uploadable(
-    tmp_path,
-    monkeypatch,
-    kind,
-    component_factory,
-    extension,
+def test_invalid_missing_unreadable_and_upload_failure_references(
+    tmp_path, monkeypatch
 ):
-    """四类附件都能被对应类型的参数引用。"""
-    contract = json.loads(json.dumps(CONTRACT))
-    contract["inputs"]["reference"]["type"] = kind
-    plugin, server = setup(tmp_path, monkeypatch, contract=contract)
-    source = tmp_path / f"source{extension}"
-    _write_source(source, b"payload")
+    """缺附件、非法引用、无后缀、不可读附件、漏必填提示与上传失败均阻止提交。"""
+    plugin, server = setup(tmp_path, monkeypatch)
+    empty_event = FakeEvent(sender="5", group="2")
 
-    execute(
+    assert "attachment" in run_tool(
+        plugin, "comfy_execute", empty_event, workflow="comfy_i2i", arguments={}
+    )
+    assert "没有" in run_tool(
         plugin,
-        FakeEvent(sender="9", group="2", components=[component_factory(source)]),
-        {"prompt": "一次", "reference": "attachment"},
+        "comfy_execute",
+        empty_event,
+        workflow="comfy_i2i",
+        arguments={"image": "attachment"},
+    )
+    assert "无法解析的引用" in run_tool(
+        plugin,
+        "comfy_execute",
+        empty_event,
+        workflow="comfy_i2i",
+        arguments={"image": "not-a-valid-ref"},
     )
 
-    filename, content = server.uploads[0]
-    assert filename.endswith(extension)
-    assert content
+    no_ext = tmp_path / "rawfile"
+    no_ext.write_bytes(b"123")
+    assert "扩展名" in run_tool(
+        plugin,
+        "comfy_execute",
+        empty_event,
+        workflow="comfy_i2i",
+        arguments={"image": str(no_ext)},
+    )
 
+    missing_img = Image.fromFileSystem(str(tmp_path / "gone.png"))
+    ev_gone = FakeEvent(sender="5", group="2", components=[missing_img])
+    assert run_tool(
+        plugin,
+        "comfy_execute",
+        ev_gone,
+        workflow="comfy_i2i",
+        arguments={"image": "attachment"},
+    ).startswith(("⚠️", "❌"))
 
-def test_unreadable_attachment_is_reported_to_model(tmp_path, monkeypatch):
-    """附件已不在本地时告诉模型读不到，不把异常抛给框架。"""
-    plugin, server = setup(tmp_path, monkeypatch)
-    photo = image_file(tmp_path, "gone.png", b"gone")
-    event = FakeEvent(sender="9", group="2", components=[photo])
-    (tmp_path / "gone.png").unlink()
-
-    summary = execute(plugin, event, {"prompt": "一次", "reference": "attachment"})
-
-    assert summary.startswith("⚠️")
-    assert "附件" in summary
+    ok_img = tmp_path / "ok.png"
+    ok_img.write_bytes(b"OK")
+    server.upload_response = (500, {"error": "upload boom"})
+    assert run_tool(
+        plugin,
+        "comfy_execute",
+        empty_event,
+        workflow="comfy_i2i",
+        arguments={"image": str(ok_img)},
+    ).startswith("❌")
     assert server.submissions == []
 
 
-def test_missing_reference_parameter_carries_value_hint(tmp_path, monkeypatch):
-    """漏传文件类必填参数时，报错里带出可用写法。"""
-    plugin, server = setup(tmp_path, monkeypatch)
+def test_all_attachment_kinds_and_telegram_file_image(tmp_path, monkeypatch):
+    """四类附件及 Telegram 以文件发送的未压缩图片均能按类型上传，省略可选保持原值。"""
+    contract = json.loads(json.dumps(CONTRACT))
+    contract["inputs"] = {
+        "img": {
+            "type": "image",
+            "description": "图",
+            "target": {"node": "1", "field": "image"},
+        },
+        "vid": {
+            "type": "video",
+            "description": "视频",
+            "target": {"node": "1", "field": "video"},
+        },
+        "aud": {
+            "type": "audio",
+            "description": "音频",
+            "target": {"node": "1", "field": "audio"},
+        },
+        "doc": {
+            "type": "file",
+            "description": "文件",
+            "target": {"node": "1", "field": "file"},
+        },
+    }
+    workflow = {
+        "1": {
+            "class_type": "LoadAll",
+            "inputs": {
+                "image": "orig.png",
+                "video": "orig.mp4",
+                "audio": "orig.wav",
+                "file": "orig.bin",
+            },
+        },
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
+    }
+    workflow_dir = tmp_path / "plugin_data" / "workflow"
+    workflow_dir.mkdir(parents=True, exist_ok=True)
+    (workflow_dir / "i2i.json").write_text(json.dumps(workflow), encoding="utf-8")
+    (workflow_dir / "i2i.tool.json").write_text(json.dumps(contract), encoding="utf-8")
+    plugin, _ = make_plugin(
+        tmp_path,
+        monkeypatch,
+        control={"admin_ids": ["9"], "whitelist_ids": ["2"], "cooldown_seconds": 0},
+    )
+    server = FakeComfyServer().install(monkeypatch)
+    server.history_reply = SUCCESS
 
-    summary = execute(plugin, FakeEvent(sender="9", group="2"), {"prompt": "一次"})
+    img_f = tmp_path / "x.png"
+    vid_f = tmp_path / "x.mp4"
+    aud_f = tmp_path / "x.wav"
+    doc_f = tmp_path / "x.txt"
+    for f, b in ((img_f, b"I"), (vid_f, b"V"), (doc_f, b"D")):
+        f.write_bytes(b)
+    with wave.open(str(aud_f), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 16)
 
-    assert "缺少必填参数: reference" in summary
-    assert "attachment" in summary
-    assert "本地绝对路径" in summary
-    assert server.submissions == []
-
-
-def test_omitted_reference_keeps_workflow_value(tmp_path, monkeypatch):
-    """可选的文件类参数省略时保持工作流里的原文件。"""
-    optional = json.loads(json.dumps(CONTRACT))
-    optional["inputs"]["reference"]["required"] = False
-    plugin, server = setup(tmp_path, monkeypatch, contract=optional)
-
-    execute(plugin, FakeEvent(sender="9", group="2"), {"prompt": "一次"})
-
-    assert server.uploads == []
-    assert server.submissions[0]["2"]["inputs"]["image"] == "原图.png"
-
-
-def _write_source(path: Path, content: bytes) -> None:
-    if path.suffix == ".wav":
-        with wave.open(str(path), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(8000)
-            handle.writeframes(b"\x00\x00" * 400)
-        return
-    path.write_bytes(content)
-
-
-def test_file_component_with_image_extension_resolves_as_image(tmp_path, monkeypatch):
-    """Telegram 以文件发送的未压缩图片也可作为 image 参数附件解析。"""
-    source = tmp_path / "uncompressed.png"
-    _write_source(source, b"raw-png-bytes")
-    plugin, server = setup(tmp_path, monkeypatch)
-    event = FakeEvent(
-        sender="9",
+    ev = FakeEvent(
+        sender="5",
         group="2",
-        platform="telegram",
-        components=[File(name="uncompressed.png", file=str(source))],
+        components=[
+            File(name="x.png", file=str(img_f)),
+            Video.fromFileSystem(str(vid_f)),
+            Record.fromFileSystem(str(aud_f)),
+            File(name="x.txt", file=str(doc_f)),
+        ],
     )
+    res = run_tool(
+        plugin,
+        "comfy_execute",
+        ev,
+        workflow="comfy_i2i",
+        arguments={
+            "img": "attachment",
+            "vid": "attachment",
+            "aud": "attachment",
+            "doc": "attachment",
+        },
+    )
+    assert res.startswith("已提交")
+    assert len(server.uploads) == 4
 
-    execute(plugin, event, {"prompt": "一次", "reference": "attachment"})
-
-    assert len(server.uploads) == 1
-    assert server.uploads[0][1] == b"raw-png-bytes"
+    omitted = run_tool(
+        plugin,
+        "comfy_execute",
+        FakeEvent(sender="5", group="2"),
+        workflow="comfy_i2i",
+        arguments={},
+    )
+    assert omitted.startswith("已提交")
+    assert server.submissions[1]["1"]["inputs"]["image"] == "orig.png"

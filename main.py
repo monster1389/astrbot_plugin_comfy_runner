@@ -9,23 +9,26 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
-from .comfy_runner import commands
-from .comfy_runner.access import AccessController, load_lexicon
-from .comfy_runner.background import BackgroundJobs
-from .comfy_runner.comfy import ComfyClient
-from .comfy_runner.commands import CommandContext
-from .comfy_runner.config import Config
-from .comfy_runner.execution import ConcurrencyGate, WorkflowExecutor
-from .comfy_runner.interactive import InteractiveManager
-from .comfy_runner.paths import PLUGIN_DIR, clear_temp_dir, prepare_data_dir
-from .comfy_runner.registry import load_contracts
-from .comfy_runner.tasks import TaskStore
-from .comfy_runner.tools import (
-    TOOL_NAMES,
-    WorkflowToolAdapter,
-    build_function_tools,
+from .comfy_runner.core.runner import (
+    BackgroundJobs,
+    ConcurrencyGate,
+    WorkflowExecutor,
+    WorkflowRunner,
 )
-from .comfy_runner.web import WebController
+from .comfy_runner.core.workflows import load_contracts
+from .comfy_runner.entries import commands
+from .comfy_runner.entries.commands import CommandContext, InteractiveManager
+from .comfy_runner.entries.tools import TOOL_NAMES, build_function_tools
+from .comfy_runner.entries.web import WebController
+from .comfy_runner.infra.access import AccessController, load_lexicon
+from .comfy_runner.infra.comfy import ComfyClient
+from .comfy_runner.infra.config import (
+    PLUGIN_DIR,
+    Config,
+    clear_temp_dir,
+    prepare_data_dir,
+)
+from .comfy_runner.infra.sqlite import TaskStore
 
 
 class ComfyUIPlugin(Star):
@@ -66,7 +69,7 @@ class ComfyUIPlugin(Star):
         self.model_contracts = [
             contract for contract in self.contracts if contract.model_visible
         ]
-        self.adapter = WorkflowToolAdapter(
+        self.runner = WorkflowRunner(
             self.access,
             WorkflowExecutor(self.client),
             self.gate,
@@ -77,10 +80,10 @@ class ComfyUIPlugin(Star):
             {contract.name: contract for contract in self.contracts},
         )
         self.interactive = InteractiveManager(
-            self.adapter,
+            self.runner,
             execution.interactive_timeout_seconds,
         )
-        self.function_tools = build_function_tools(self.adapter, __name__)
+        self.function_tools = build_function_tools(self.runner, __name__)
         self.cmd_ctx = CommandContext(
             self.cfg,
             self.access,
@@ -135,12 +138,12 @@ class ComfyUIPlugin(Star):
         ]
         self.contracts = contracts
         self.model_contracts = model_contracts
-        self.adapter.catalog.clear()
-        self.adapter.catalog.update(
+        self.runner.catalog.clear()
+        self.runner.catalog.update(
             {contract.name: contract for contract in model_contracts}
         )
-        self.adapter.all_contracts.clear()
-        self.adapter.all_contracts.update(
+        self.runner.all_contracts.clear()
+        self.runner.all_contracts.update(
             {contract.name: contract for contract in contracts}
         )
         names = tuple(contract.name for contract in contracts)
@@ -152,7 +155,7 @@ class ComfyUIPlugin(Star):
     def _sync_tool_registration(self, has_workflows: bool) -> None:
         """在模型可见契约数量跨过零边界时同步注册或移除工作流工具。"""
         if has_workflows and not self.function_tools:
-            self.function_tools = build_function_tools(self.adapter, __name__)
+            self.function_tools = build_function_tools(self.runner, __name__)
             self.context.add_llm_tools(*self.function_tools)
             logger.info(f"[ComfyUI] 已注册 {len(self.function_tools)} 个工作流工具")
             return

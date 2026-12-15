@@ -1,19 +1,21 @@
-"""工具契约：格式校验、语义校验与模型参数 Schema 生成。"""
+"""工作流与工具契约：扫描、Schema/语义/远端校验、图填参与产物提取。"""
 
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from astrbot.api import logger
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
-CONTRACT_SUFFIX = ".tool.json"
-WORKFLOW_SUFFIX = ".json"
+from ..infra.comfy import ArtifactRef, OutputError, artifact_ref, ensure_success
+from ..infra.config import CONTRACT_SUFFIX, WORKFLOW_SUFFIX
+
 SCHEMA_RELATIVE_PATH = Path("schemas") / "tool-contract-v1.schema.json"
 JSON_TYPES = {
     "string": "string",
@@ -860,3 +862,249 @@ def is_link_value(value: Any) -> bool:
         and isinstance(value[1], int)
         and not isinstance(value[1], bool)
     )
+
+@dataclass(frozen=True, slots=True)
+class ContractReport:
+    """一个契约文件的检查结果。"""
+
+    path: Path
+    contract: ToolContract | None
+    errors: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        """没有任何问题时为 True。"""
+        return not self.errors
+
+    @property
+    def model_visible(self) -> bool:
+        """契约可用且声明对模型可见时为 True。"""
+        return self.contract is not None and self.contract.model_visible
+
+
+def discover_contracts(workflow_dir: Path) -> list[Path]:
+    """列出目录里的全部契约文件。
+
+    Args:
+        workflow_dir: 工作流目录。
+
+    Returns:
+        按文件名排序的契约路径；目录不存在时为空列表。
+    """
+    if not workflow_dir.exists():
+        return []
+    return sorted(workflow_dir.glob(f"*{CONTRACT_SUFFIX}"))
+
+
+def inspect_contracts(workflow_dir: Path, plugin_dir: Path) -> list[ContractReport]:
+    """检查全部契约。
+
+    Args:
+        workflow_dir: 工作流目录。
+        plugin_dir: 插件根目录，用于定位契约 Schema。
+
+    Returns:
+        每个契约文件的检查结果。
+
+    Raises:
+        ContractError: 契约 Schema 文件本身不可用。
+    """
+    schema = load_contract_schema(plugin_dir)
+    reports: list[ContractReport] = []
+    for path in discover_contracts(workflow_dir):
+        try:
+            contract = load_contract(path, schema)
+        except ContractError as exc:
+            problems = tuple(str(exc).splitlines())
+            reports.append(ContractReport(path, None, problems))
+            continue
+        reports.append(
+            ContractReport(path, contract, tuple(validate_contract(contract))),
+        )
+    return _with_name_errors(reports)
+
+
+def load_contracts(workflow_dir: Path, plugin_dir: Path) -> list[ToolContract]:
+    """构建全部合法的契约集合。
+
+    Args:
+        workflow_dir: 工作流目录。
+        plugin_dir: 插件根目录。
+
+    Returns:
+        按工具名排序的契约列表；没有契约时为空列表。
+
+    Raises:
+        ContractError: 任一契约文件不符合格式、语义不成立或名称重复。
+    """
+    reports = inspect_contracts(workflow_dir, plugin_dir)
+    blocking = [report for report in reports if not report.ok]
+    if blocking:
+        detail = "\n".join(error for report in blocking for error in report.errors)
+        raise ContractError(f"工具契约不合法:\n{detail}")
+
+    contracts = [
+        report.contract for report in reports if report.contract is not None
+    ]
+    contracts.sort(key=lambda contract: contract.name)
+    return contracts
+
+
+def _with_name_errors(reports: list[ContractReport]) -> list[ContractReport]:
+    grouped: dict[str, list[ContractReport]] = {}
+    for report in reports:
+        contract = report.contract
+        if contract is None:
+            continue
+        grouped.setdefault(contract.name, []).append(report)
+
+    duplicates: dict[Path, str] = {}
+    for name in sorted(grouped):
+        group = grouped[name]
+        if len(group) < 2:
+            continue
+        for report in group:
+            others = [item.path.name for item in group if item.path != report.path]
+            duplicates[report.path] = (
+                f"{report.path.name}: 工具名 {name} 与 {', '.join(others)} 重复"
+            )
+
+    if not duplicates:
+        return reports
+    return [
+        replace(report, errors=report.errors + (duplicates[report.path],))
+        if report.path in duplicates
+        else report
+        for report in reports
+    ]
+
+@dataclass(frozen=True, slots=True)
+class FileArtifact:
+    """一个待按需拉取的文件类正式产物。"""
+
+    output: str
+    type: str
+    ref: ArtifactRef
+
+    @property
+    def suffix(self) -> str:
+        """产物文件的扩展名。"""
+        return Path(self.ref.filename).suffix
+
+    @property
+    def filename(self) -> str:
+        """产物在 ComfyUI 里的原文件名。"""
+        return Path(self.ref.filename).name
+
+
+@dataclass(frozen=True, slots=True)
+class TextArtifact:
+    """一个从执行结果直接取到的文本正式产物。"""
+
+    output: str
+    text: str
+
+
+Artifact = FileArtifact | TextArtifact
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionResult:
+    """一次执行的产物集合。"""
+
+    prompt_id: str
+    artifacts: tuple[Artifact, ...]
+
+def extract_execution_result(
+    contract: ToolContract,
+    prompt_id: str,
+    entry: dict[str, Any],
+) -> ExecutionResult:
+    """从 ComfyUI ``history`` 条目里提取并校验全部正式产物。
+
+    Args:
+        contract: 工具契约。
+        prompt_id: 任务 ID。
+        entry: ``history`` 里的任务结果。
+
+    Returns:
+        结构化的产物元数据集合。
+
+    Raises:
+        ExecutionFailed: 执行状态为失败。
+        ExecutionUnknown: 执行状态不完整。
+        OutputError: 声明的产物缺失、为空或结构不符。
+    """
+    artifacts: list[Artifact] = []
+    for output, mapping, index, value in declared_outputs(contract, entry):
+        if mapping.type == TEXT_OUTPUT_TYPE:
+            if not isinstance(value, str) or not value:
+                raise OutputError(f"产物 {output} 的第 {index} 项不是文本")
+            artifacts.append(TextArtifact(output=output, text=value))
+            continue
+        ref = artifact_ref(value)
+        if ref is None:
+            raise OutputError(f"产物 {output} 的第 {index} 项不是可下载的产物")
+        artifacts.append(
+            FileArtifact(output=output, type=mapping.type, ref=ref)
+        )
+    return ExecutionResult(prompt_id=prompt_id, artifacts=tuple(artifacts))
+
+
+def apply_arguments(
+    contract: ToolContract,
+    graph: dict[str, Any],
+    arguments: dict[str, Any],
+) -> None:
+    """只覆盖本次显式提供的参数。
+
+    Args:
+        contract: 工具契约。
+        graph: 本次执行专用的工作流副本。
+        arguments: 本次调用显式提供的参数。
+    """
+    for name, value in arguments.items():
+        parameter = contract.inputs[name]
+        graph[parameter.node]["inputs"][parameter.field] = value
+        logger.debug(f"[ComfyUI] 覆盖 {parameter.target} <- {name}")
+
+
+def declared_outputs(
+    contract: ToolContract,
+    entry: dict[str, Any],
+) -> list[tuple[str, OutputMapping, int, Any]]:
+    """从执行结果里取出全部正式产物的原始条目。
+
+    Args:
+        contract: 工具契约。
+        entry: ``history`` 里的任务结果。
+
+    Returns:
+        产物名、输出映射、项序号与原始条目，同一字段内保持 ComfyUI
+        返回顺序，不同输出映射按产物名排序。
+
+    Raises:
+        ExecutionFailed: 执行状态为失败。
+        ExecutionUnknown: 执行状态不完整。
+        OutputError: 声明的产物缺失或为空。
+    """
+    ensure_success(entry)
+
+    outputs = entry.get("outputs")
+    if not isinstance(outputs, dict):
+        raise OutputError("执行结果缺少 outputs")
+
+    items: list[tuple[str, OutputMapping, int, Any]] = []
+    for name in sorted(contract.outputs):
+        mapping = contract.outputs[name]
+        node_output = outputs.get(mapping.node)
+        if not isinstance(node_output, dict):
+            raise OutputError(f"产物 {name} 的输出节点 {mapping.node} 没有结果")
+
+        values = node_output.get(mapping.field)
+        if not isinstance(values, list) or not values:
+            raise OutputError(f"产物 {name} 的字段 {mapping.target} 没有内容")
+
+        for index, value in enumerate(values, start=1):
+            items.append((name, mapping, index, value))
+    return items

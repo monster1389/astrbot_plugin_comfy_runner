@@ -11,14 +11,14 @@ from astrbot.api import logger
 from astrbot.api.star import Context
 from astrbot.api.web import JSONResponse, error_response, json_response, request
 
-from .comfy import ComfyError
-from .contract import (
-    CONTRACT_SUFFIX,
-    WORKFLOW_SUFFIX,
+from ..core.workflows import (
     ContractError,
+    ContractReport,
     ToolContract,
     contract_view,
+    discover_contracts,
     graph_target_errors,
+    inspect_contracts,
     is_link_value,
     load_contract,
     load_contract_schema,
@@ -28,8 +28,13 @@ from .contract import (
     validate_contract,
     validate_workflow_data,
 )
-from .paths import PLUGIN_DIR, is_aux_file
-from .registry import ContractReport, discover_contracts, inspect_contracts
+from ..infra.comfy import ComfyError
+from ..infra.config import (
+    CONTRACT_SUFFIX,
+    PLUGIN_DIR,
+    WORKFLOW_SUFFIX,
+    is_aux_file,
+)
 
 if TYPE_CHECKING:
     from ..main import ComfyUIPlugin

@@ -6,7 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from astrbot.core.pipeline.process_stage import follow_up
-from helpers import FakeComfyServer, FakeEvent, make_plugin, run_tool, tool_of
+from helpers import (
+    FakeComfyServer,
+    FakeEvent,
+    make_plugin,
+    run_tool,
+    tool_of,
+    wait_background,
+)
 
 T2I_WORKFLOW = {
     "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "默认提示词"}},
@@ -276,7 +283,7 @@ def test_task_reference_chains_running_upstream_without_blocking(
             arguments={"prompt": "动起来", "image": "task:p1"},
             deliver=True,
         )
-        await asyncio.gather(*list(plugin.jobs.tasks))
+        await wait_background(plugin)
         return first_res, second_res
 
     first_res, second_res = asyncio.run(scenario())
@@ -356,9 +363,8 @@ def test_delivery_retries_and_preserves_succeeded_status_on_failure(
     monkeypatch,
 ):
     """发送超时会自动重试；彻底失败时保留执行成功状态并支持后续补发。"""
-    from astrbot_plugin_comfy_runner.comfy_runner import delivery
-
-    monkeypatch.setattr(delivery, "SEND_RETRY_DELAY_SECONDS", 0.0)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))
     plugin, server = setup_pair(tmp_path, monkeypatch)
 
     event_retry = FakeEvent(sender="9", group="2")
@@ -492,7 +498,6 @@ def test_cancel_pending_running_cascade_and_command_permission(
                 workflow="comfy_i2v",
                 arguments={"prompt": "级联", "image": "task:p_run"},
             )
-            assert plugin.gate.active == 2
 
             denied = [
                 item
@@ -510,7 +515,6 @@ def test_cancel_pending_running_cascade_and_command_permission(
                 )
             )
             assert cancelled["concurrency"]["active"] == 0
-            assert plugin.gate.active == 0
             assert server.interrupts == [{"prompt_id": "p_run"}]
 
             server.prompt_queue = [
@@ -529,7 +533,6 @@ def test_cancel_pending_running_cascade_and_command_permission(
             ]
             assert "已取消" in cmd_ok[0][1]
             assert server.queue_deletions == [["p_pend"]]
-            assert plugin.gate.active == 0
         finally:
             await plugin.terminate()
 

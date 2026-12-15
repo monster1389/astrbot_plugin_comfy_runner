@@ -200,6 +200,15 @@ def collect(gen) -> list:
     return asyncio.run(_collect(gen))
 
 
+
+
+async def wait_background(plugin) -> None:
+    """等待插件当前全部后台任务结束。"""
+    tasks = list(plugin.jobs.tasks)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def run_tool(plugin, name: str, event, **arguments):
     """按 AstrBot 的调用方式执行一次工具，并等后台交付结束。
 
@@ -215,7 +224,7 @@ def run_tool(plugin, name: str, event, **arguments):
 
     async def scenario() -> str:
         summary = await tool_of(plugin, name).handler(event, **arguments)
-        await asyncio.gather(*plugin.jobs.tasks)
+        await wait_background(plugin)
         return summary
 
     return asyncio.run(scenario())

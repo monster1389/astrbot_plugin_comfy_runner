@@ -12,6 +12,7 @@ from helpers import (
     FakeEvent,
     make_plugin,
     sent_texts,
+    wait_background,
 )
 
 WORKFLOW = {
@@ -185,7 +186,7 @@ def test_command_only_workflow_runs_multi_turn_without_llm_tools(
             await dispatch_reply(t4)
             assert "已提交工作流 comfy_cmd_demo" in sent_texts(t4)[0]
 
-            await asyncio.gather(*list(plugin.jobs.tasks), return_exceptions=True)
+            await wait_background(plugin)
             assert len(server.submissions) == 1
             graph = server.submissions[0]
             assert graph["1"]["inputs"]["text"] == "一只蓝猫"
@@ -271,7 +272,7 @@ def test_interactive_media_inputs_accept_attachments_and_http_reject_local_paths
             await dispatch_reply(url_turn)
             assert "已提交工作流 comfy_media" in sent_texts(url_turn)[0]
 
-            await asyncio.gather(*list(plugin.jobs.tasks), return_exceptions=True)
+            await wait_background(plugin)
             assert len(server.uploads) == 2
             assert len(server.submissions) == 1
         finally:
@@ -303,7 +304,7 @@ def test_interactive_run_now_and_zero_param_and_cancel(tmp_path, monkeypatch):
             zero_ev = FakeEvent("/comfy run comfy_zero", sender="5", group="2")
             zero_res = await run_cmd(plugin, zero_ev)
             assert "已提交工作流 comfy_zero" in zero_res[0][1]
-            await asyncio.gather(*list(plugin.jobs.tasks), return_exceptions=True)
+            await wait_background(plugin)
             assert len(server.submissions) == 1
 
             start = FakeEvent("/comfy run comfy_cmd_demo", sender="5", group="2")
@@ -322,7 +323,7 @@ def test_interactive_run_now_and_zero_param_and_cancel(tmp_path, monkeypatch):
             run_now = FakeEvent("立即执行", sender="5", group="2")
             await dispatch_reply(run_now)
             assert "已提交工作流 comfy_cmd_demo" in sent_texts(run_now)[0]
-            await asyncio.gather(*list(plugin.jobs.tasks), return_exceptions=True)
+            await wait_background(plugin)
             assert len(server.submissions) == 2
 
             start2 = FakeEvent("/comfy run comfy_cmd_demo", sender="5", group="2")
@@ -370,7 +371,7 @@ def test_interactive_sensitive_cooldown_and_timeout(tmp_path, monkeypatch):
             done = FakeEvent("立即执行", sender="5", group="2")
             await dispatch_reply(done)
             assert "已提交工作流 comfy_cmd_demo" in sent_texts(done)[0]
-            await asyncio.gather(*list(plugin.jobs.tasks), return_exceptions=True)
+            await wait_background(plugin)
 
             start2 = FakeEvent("/comfy run comfy_cmd_demo", sender="5", group="2")
             await run_cmd(plugin, start2)
@@ -423,7 +424,7 @@ def test_interactive_run_by_index_and_rejects_extra_args(tmp_path, monkeypatch):
             done = FakeEvent("立即执行", sender="5", group="2")
             await dispatch_reply(done)
             assert "已提交工作流 comfy_cmd_demo" in sent_texts(done)[0]
-            await asyncio.gather(*list(plugin.jobs.tasks), return_exceptions=True)
+            await wait_background(plugin)
             assert len(server.submissions) == 1
             assert server.submissions[0]["1"]["inputs"]["text"] == "一只白猫"
         finally:

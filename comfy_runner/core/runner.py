@@ -1,4 +1,4 @@
-"""工作流工具入口：清单、契约查看、提交执行、任务管理与后台交付。"""
+"""工作流执行流水线：并发控制、依赖编排、后台交付与任务生命周期管理。"""
 
 from __future__ import annotations
 
@@ -6,142 +6,269 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import FunctionTool, logger
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.core.pipeline.process_stage import follow_up
 
-from .access import AccessController, scoped_id
-from .background import BackgroundJobs
-from .comfy import ComfyError, ExecutionTimeout, ExecutionUnknown
-from .contract import (
+from ..infra.access import AccessController, scoped_id
+from ..infra.comfy import (
+    ComfyClient,
+    ComfyError,
+    ExecutionTimeout,
+    ExecutionUnknown,
+)
+from ..infra.config import cleanup_temp_artifact, resolve_temp_path
+from ..infra.media import (
+    Attachments,
+    MediaError,
+    MediaPayload,
+    TaskReferenceResolver,
+    artifact_components,
+    parse_task_reference,
+    resolve_reference,
+    send_chain,
+    send_text,
+)
+from ..infra.sqlite import (
+    TERMINAL_TASK_STATUSES,
+    StoredArtifact,
+    TaskRecord,
+    TaskStore,
+)
+from .workflows import (
     ContractError,
+    ExecutionResult,
+    FileArtifact,
     ParameterMapping,
+    TextArtifact,
     ToolContract,
+    apply_arguments,
     contract_view,
+    expand_value_template,
+    extract_execution_result,
     input_target_errors,
     read_workflow,
     validate_arguments,
 )
-from .delivery import artifact_components, send_chain, send_text
-from .execution import (
-    ConcurrencyGate,
-    ExecutionResult,
-    FileArtifact,
-    TextArtifact,
-    WorkflowExecutor,
-    extract_execution_result,
-)
-from .media import (
-    Attachments,
-    MediaError,
-    MediaPayload,
-    parse_task_reference,
-    resolve_reference,
-)
-from .paths import cleanup_temp_artifact, resolve_temp_path
-from .tasks import TERMINAL_TASK_STATUSES, StoredArtifact, TaskRecord, TaskStore
-
-ToolHandler = Callable[..., Awaitable[str]]
-
-LIST_NAME = "comfy_list"
-INSPECT_NAME = "comfy_inspect"
-EXECUTE_NAME = "comfy_execute"
-TASK_NAME = "comfy_task"
-TOOL_NAMES = (LIST_NAME, INSPECT_NAME, EXECUTE_NAME, TASK_NAME)
 
 TASK_ACTIONS = ("status", "wait", "download", "deliver", "cancel")
 WAIT_ABORT_SLICE_SECONDS = 0.25
 
-LIST_DESCRIPTION = (
-    "列出可用的 ComfyUI 工作流。用户要生成图片、改图或生成视频，或提到 ComfyUI 时，"
-    "先调用本工具。不要用 shell、python、curl 直接请求 ComfyUI 的 HTTP 接口。"
-)
-INSPECT_DESCRIPTION = "查看一个 ComfyUI 工作流的参数名、类型、约束与产物类型"
-EXECUTE_DESCRIPTION = (
-    "提交一次 ComfyUI 工作流执行，是调用 ComfyUI 的唯一入口；提交成功后立即返回"
-    "任务 ID，可根据 deliver 参数决定完成后是否自动发送到当前会话"
-)
-TASK_DESCRIPTION = (
-    "查询、等待、下载、发送或取消工作流任务。不要用 shell、python、curl "
-    "查询 ComfyUI 队列历史或手动发送产物。"
-)
+class BackgroundJobs:
+    """持有本插件启动的后台任务。"""
 
-WORKFLOW_PROPERTY = {
-    "type": "string",
-    "description": "工作流名称，与 comfy_list 返回的 name 一致",
-}
+    def __init__(self) -> None:
+        """初始化空的任务集合。"""
+        self._tasks: set[asyncio.Task[None]] = set()
 
-LIST_PARAMETERS: dict[str, Any] = {
-    "type": "object",
-    "properties": {},
-    "required": [],
-    "additionalProperties": False,
-}
+    @property
+    def tasks(self) -> tuple[asyncio.Task[None], ...]:
+        """当前尚未结束的后台任务。"""
+        return tuple(self._tasks)
 
-INSPECT_PARAMETERS: dict[str, Any] = {
-    "type": "object",
-    "properties": {"workflow": WORKFLOW_PROPERTY},
-    "required": ["workflow"],
-    "additionalProperties": False,
-}
+    def start(
+        self,
+        coroutine: Coroutine[Any, Any, None],
+        label: str,
+    ) -> asyncio.Task[None]:
+        """启动一个后台任务。
 
-EXECUTE_PARAMETERS: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "workflow": WORKFLOW_PROPERTY,
-        "arguments": {
-            "type": "object",
-            "description": "按该工作流的参数契约传入；不需要参数时可省略",
-        },
-        "deliver": {
-            "type": "boolean",
-            "description": (
-                "完成后是否自动将产物发送到当前会话，默认为 true；"
-                "批量生成或作为下游工作流前置输入时可设为 false"
-            ),
-            "default": True,
-        },
-    },
-    "required": ["workflow"],
-    "additionalProperties": False,
-}
+        Args:
+            coroutine: 后台协程。
+            label: 出现在日志与任务名里的标识。
 
-TASK_PARAMETERS: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "action": {
-            "type": "string",
-            "enum": list(TASK_ACTIONS),
-            "description": (
-                "操作类型：status 查看并发与任务状态；wait 等待任务完成；"
-                "download 将产物下载到临时目录并返回路径；"
-                "deliver 将任务产物发送到当前会话；cancel 取消队列或运行中的任务"
-            ),
-        },
-        "prompt_id": {
-            "type": "string",
-            "description": (
-                "目标任务 ID（或逗号分隔的多个任务 ID，用于 wait/cancel）；"
-                "action 为 status 时可省略以列出最近任务"
-            ),
-        },
-        "index": {
-            "type": "integer",
-            "minimum": 1,
-            "description": (
-                "可选，指定第几个产物（从 1 开始），用于 download 或 deliver"
-            ),
-        },
-    },
-    "required": ["action"],
-    "additionalProperties": False,
-}
+        Returns:
+            新建的任务，可用于登记结束回调。
+        """
+        task = asyncio.create_task(coroutine, name=label)
+        self._tasks.add(task)
+        task.add_done_callback(self._finish)
+        logger.info(f"[ComfyUI] 后台任务已启动: {label}")
+        return task
 
+    async def cancel_all(self) -> None:
+        """取消并等待全部后台任务结束。"""
+        tasks = tuple(self._tasks)
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        logger.info(f"[ComfyUI] 已取消 {len(tasks)} 个后台任务")
+
+    def _finish(self, task: asyncio.Task[None]) -> None:
+        """回收已结束的任务并记录未被处理的异常。
+
+        Args:
+            task: 刚结束的后台任务。
+        """
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None:
+            return
+        logger.error(
+            f"[ComfyUI] 后台任务 {task.get_name()} 失败: {error}",
+            exc_info=error,
+        )
+
+class ConcurrencyGate:
+    """入口并发名额；超限直接拒绝，不建等待队列。"""
+
+    def __init__(self, limit: int) -> None:
+        """设置并发上限。
+
+        Args:
+            limit: 允许同时执行的最大数量。
+
+        Raises:
+            ValueError: 上限小于 1。
+        """
+        if limit < 1:
+            raise ValueError(f"并发上限必须大于 0，实际为 {limit}")
+        self._limit = limit
+        self._active = 0
+
+    @property
+    def limit(self) -> int:
+        """并发上限。"""
+        return self._limit
+
+    @property
+    def active(self) -> int:
+        """当前正在执行的数量。"""
+        return self._active
+
+    def try_acquire(self) -> bool:
+        """尝试占用一个名额。
+
+        Returns:
+            成功占用时为 True；已满时为 False。
+        """
+        if self._active >= self._limit:
+            return False
+        self._active += 1
+        return True
+
+    def release(self) -> None:
+        """释放一个名额。
+
+        Raises:
+            RuntimeError: 没有可释放的名额。
+        """
+        if self._active <= 0:
+            raise RuntimeError("并发名额已经全部释放")
+        self._active -= 1
+
+
+class WorkflowExecutor:
+    """按契约提交并等待一次工作流执行。"""
+
+    def __init__(self, client: ComfyClient) -> None:
+        """记录 ComfyUI 客户端。
+
+        Args:
+            client: 提交与查询使用的客户端。
+        """
+        self.client = client
+
+    async def submit(
+        self,
+        contract: ToolContract,
+        arguments: dict[str, Any],
+        attachments: Attachments,
+        task_resolver: TaskReferenceResolver | None = None,
+        pre_uploaded: dict[str, str] | None = None,
+    ) -> str:
+        """校验映射、上传附件并提交一次执行。
+
+        Args:
+            contract: 工具契约。
+            arguments: 本次调用显式提供的参数。
+            attachments: 本次消息里的附件，供文件类参数引用。
+            task_resolver: 可选的上游任务产物解析回调。
+            pre_uploaded: 已经在前置阶段上传完成的文件名映射。
+
+        Returns:
+            ComfyUI 分配的任务 ID。
+
+        Raises:
+            ContractError: 工作流文件里契约声明的映射已不成立。
+            MediaError: 文件类参数的引用无法解析。
+            ComfyError: 附件上传失败、提交失败或提交结果未知。
+        """
+        graph = read_workflow(contract.workflow_path)
+        problems = input_target_errors(contract, graph, contract.path.name)
+        if problems:
+            raise ContractError("\n".join(problems))
+
+        uploaded_map = pre_uploaded or {}
+        values = dict(arguments)
+        now = datetime.now()
+        for name, parameter in contract.inputs.items():
+            if parameter.value_template is not None:
+                values[name] = expand_value_template(parameter.value_template, now)
+                continue
+            if not parameter.is_reference or name not in arguments:
+                continue
+            if name in uploaded_map:
+                values[name] = uploaded_map[name]
+                continue
+            payload = await resolve_reference(
+                arguments[name],
+                parameter.type,
+                attachments,
+                task_resolver=task_resolver,
+            )
+            values[name] = await self.client.upload(
+                payload.filename,
+                payload.content,
+            )
+            logger.info(
+                f"[ComfyUI] 已上传附件 {payload.filename} "
+                f"到参数 {name} ({parameter.type})"
+            )
+
+        apply_arguments(contract, graph, values)
+        logger.info(f"[ComfyUI] 提交工作流 {contract.name}")
+
+        prompt_id = await self.client.submit(graph)
+        logger.info(f"[ComfyUI] 已接受 {contract.name} | prompt_id: {prompt_id}")
+        return prompt_id
+
+    async def collect(
+        self,
+        contract: ToolContract,
+        prompt_id: str,
+        abort_check: Callable[[], str | None] | None = None,
+    ) -> ExecutionResult:
+        """等待同一个任务完成并提取声明的正式产物元数据。
+
+        Args:
+            contract: 工具契约。
+            prompt_id: 已经提交的任务 ID。
+            abort_check: 可选的中断检测回调。
+
+        Returns:
+            任务 ID 与全部正式产物元数据。
+
+        Raises:
+            ComfyError: 执行失败、等待超时、被中断或状态未知。
+        """
+        entry = await self.client.wait(prompt_id, abort_check=abort_check)
+        result = extract_execution_result(contract, prompt_id, entry)
+        logger.info(
+            f"[ComfyUI] 执行完成 {contract.name} | prompt_id: {prompt_id} | "
+            f"产物: {len(result.artifacts)} 个"
+        )
+        return result
 
 class WorkflowRejected(RuntimeError):
     """入口拒绝本次调用，消息面向用户。"""
@@ -157,7 +284,7 @@ class _ActiveJob:
     prompt_id: str | None = None
 
 
-class WorkflowToolAdapter:
+class WorkflowRunner:
     """把模型调用接到清单、契约、执行、任务账本与后台交付上。"""
 
     def __init__(
@@ -1246,83 +1373,6 @@ class WorkflowToolAdapter:
         except Exception as exc:
             logger.warning(f"[ComfyUI] 发送通知消息失败: {exc}")
 
-
-def build_function_tools(
-    adapter: WorkflowToolAdapter,
-    module_path: str,
-) -> list[FunctionTool]:
-    """构建清单、查看、执行、任务管理四个固定工具。
-
-    Args:
-        adapter: 工具调用的入口。
-        module_path: 注册方模块路径，AstrBot 卸载插件时按它回收工具。
-
-    Returns:
-        可直接交给 ``Context.add_llm_tools`` 的工具列表；没有工作流时为空。
-    """
-    if not adapter.has_workflows:
-        return []
-
-    specs = (
-        (LIST_NAME, LIST_DESCRIPTION, LIST_PARAMETERS, adapter.list_workflows),
-        (
-            INSPECT_NAME,
-            INSPECT_DESCRIPTION,
-            INSPECT_PARAMETERS,
-            adapter.inspect_workflow,
-        ),
-        (
-            EXECUTE_NAME,
-            EXECUTE_DESCRIPTION,
-            EXECUTE_PARAMETERS,
-            adapter.execute_workflow,
-        ),
-        (
-            TASK_NAME,
-            TASK_DESCRIPTION,
-            TASK_PARAMETERS,
-            adapter.manage_task,
-        ),
-    )
-
-    built: list[FunctionTool] = []
-    for name, description, parameters, handler in specs:
-        function_tool = FunctionTool(
-            name=name,
-            description=description,
-            parameters=parameters,
-            handler=_guard(name, handler),
-        )
-        function_tool.__module__ = module_path
-        built.append(function_tool)
-    return built
-
-
-def _guard(name: str, handler: ToolHandler) -> ToolHandler:
-    async def guarded(event: AstrMessageEvent, **arguments: Any) -> str:
-        try:
-            return await handler(event, **arguments)
-        except WorkflowRejected as exc:
-            logger.info(f"[ComfyUI] {name} 拒绝本次调用: {exc}")
-            return str(exc)
-        except MediaError as exc:
-            logger.warning(f"[ComfyUI] {name} 附件引用无法解析: {exc}")
-            return f"⚠️ {exc}"
-        except (ContractError, ComfyError) as exc:
-            logger.warning(f"[ComfyUI] {name} 失败: {exc}")
-            return f"❌ {exc}"
-
-    return guarded
-
-
-def _arguments(raw: dict[str, Any] | None) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ContractError("参数 arguments 必须是对象")
-    return dict(raw)
-
-
 def _parse_prompt_ids(
     raw: str | None,
     allow_space: bool = False,
@@ -1483,3 +1533,11 @@ async def _sleep_wait_slice(
             return reason
         remaining -= step
     return None
+
+
+def _arguments(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ContractError("参数 arguments 必须是对象")
+    return raw
