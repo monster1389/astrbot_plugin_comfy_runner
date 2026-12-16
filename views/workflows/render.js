@@ -1,5 +1,5 @@
 /**
- * 工作流视图的 HTML 生成。
+ * 工作流与 LoRA 视图的 HTML 生成。
  *
  * 只把状态与数据拼成模板字符串：不读 DOM、不发请求。
  * 界面术语严格对齐 GLOSSARY.md，所有图标均使用内联 SVG。
@@ -8,10 +8,15 @@
 import {
   buildInspectPreview,
   draftToSafeObject,
-  filterLorasModalItems,
+  filterLoraItems,
+  findOriginalFieldValue,
   formatOriginalValue,
   formatRawValue,
+  isLoraConfigured,
+  loraItemSnapshot,
   mergeValidationItems,
+  summarizeRowConstraints,
+  supportsDefaultValue,
 } from "./state.js";
 
 const INPUT_TYPES = [
@@ -34,6 +39,13 @@ const STATUS_FILTERS = [
   ["command_only", "仅命令"],
   ["error", "有问题"],
   ["unconfigured", "无契约"],
+];
+
+const LORA_STATUS_FILTERS = [
+  ["all", "全部"],
+  ["configured", "已配置"],
+  ["unconfigured", "未配置"],
+  ["missing", "远端缺失"],
 ];
 
 const WORKSPACE_TABS = [
@@ -82,7 +94,7 @@ export function escapeHtml(text) {
 }
 
 /**
- * 渲染左侧状态筛选标签条。
+ * 渲染左侧工作流状态筛选标签条。
  *
  * @param {Array<object>} items 工作流列表。
  * @param {string} activeFilter 当前选中的状态筛选值。
@@ -168,13 +180,173 @@ export function renderWorkspace(detail, draft, uiState) {
 }
 
 /**
- * 单独渲染工作区头部与校验条所需信息（用于无刷新增量更新时复用）。
+ * 单独渲染校验条 HTML，供增量更新复用。
  *
  * @param {object} state 视图状态。
  * @returns {string} 校验条 HTML。
  */
 export function renderValidationStripHtml(state) {
   return renderValidationStrip(state);
+}
+
+/**
+ * 渲染 LoRA 筛选标签条。
+ *
+ * @param {Array<object>} items 全量 LoRA 列表。
+ * @param {string} activeFilter 当前筛选键。
+ * @returns {string} 筛选按钮 HTML。
+ */
+export function renderLoraFilters(items, activeFilter) {
+  const list = Array.isArray(items) ? items : [];
+  const counts = {
+    all: list.length,
+    configured: list.filter((item) => isLoraConfigured(item)).length,
+    unconfigured: list.filter((item) => !isLoraConfigured(item)).length,
+    missing: list.filter((item) => !item.existsRemote).length,
+  };
+  return LORA_STATUS_FILTERS.map(([key, label]) => {
+    const active = key === activeFilter ? " is-active" : "";
+    return (
+      `<button type="button" class="filter-chip${active}" data-lora-filter="${key}">` +
+      `<span>${label}</span>` +
+      `<span class="filter-count">${counts[key]}</span>` +
+      `</button>`
+    );
+  }).join("");
+}
+
+/**
+ * 渲染左侧 LoRA 列表。
+ *
+ * @param {object} loraState LoRA 视图状态。
+ * @returns {string} 列表内部 HTML。
+ */
+export function renderLoraList(loraState) {
+  if (loraState.loading) {
+    return `<div class="list-empty">正在读取远端 LoRA 列表...</div>`;
+  }
+  const matched = filterLoraItems(loraState.items, loraState.query, loraState.statusFilter);
+  if (matched.length === 0) {
+    return `<div class="list-empty">没有匹配的 LoRA</div>`;
+  }
+  return matched
+    .map((item) => {
+      const active = item.name === loraState.selectedName ? " is-active" : "";
+      const baseline = loraState.baselineMap?.get(item.name);
+      const isItemDirty = baseline !== undefined && loraItemSnapshot(item) !== baseline;
+      const configured = isLoraConfigured(item);
+      const dotClass = !item.existsRemote
+        ? "status-dot-warn"
+        : configured
+          ? "status-dot-ok"
+          : "status-dot-muted";
+      const dotTitle = !item.existsRemote
+        ? "远端不存在"
+        : configured
+          ? "已配置元数据"
+          : "尚未配置元数据";
+      const baseName = item.name.split(/[\\/]/).pop() || item.name;
+      const preview = item.description.trim() || item.triggerText.trim() || "未填写说明";
+      const dirtyDot = isItemDirty
+        ? `<span class="dirty-dot" title="有未保存更改"></span>`
+        : "";
+      const missingTag = item.existsRemote
+        ? ""
+        : `<span class="badge badge-warn">远端缺失</span>`;
+      return [
+        `<button type="button" class="workflow-item${active}" data-lora-name="${escapeHtml(item.name)}">`,
+        `<span class="workflow-item-top">`,
+        `<span class="workflow-item-name" title="${escapeHtml(item.name)}">`,
+        `<span class="status-dot ${dotClass}" title="${dotTitle}"></span>`,
+        dirtyDot,
+        `<span>${escapeHtml(baseName)}</span>`,
+        `</span>`,
+        missingTag,
+        `</span>`,
+        `<span class="workflow-item-bottom">`,
+        `<span class="workflow-item-tool" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span>`,
+        item.strengthText.trim()
+          ? `<span class="workflow-item-count">${escapeHtml(item.strengthText.trim())}</span>`
+          : "",
+        `</span>`,
+        `</button>`,
+      ].join("");
+    })
+    .join("\n");
+}
+
+/**
+ * 渲染右侧 LoRA 详情编辑区。
+ *
+ * @param {object} loraState LoRA 视图状态。
+ * @returns {string} 右侧详情 HTML。
+ */
+export function renderLoraWorkspace(loraState) {
+  if (loraState.loading) {
+    return `<div class="empty-state"><div class="empty-card"><p class="muted-text">正在读取 LoRA 列表与元数据...</p></div></div>`;
+  }
+  const notice = !loraState.remoteAvailable && loraState.remoteError
+    ? `<div class="validation-strip"><span class="validation-summary">${ICONS.alert}<span>远端 ComfyUI 暂不可达（${escapeHtml(loraState.remoteError)}），以下仅显示已保存的本地元数据。</span></span></div>`
+    : "";
+  const errBar = loraState.error
+    ? `<div class="validation-strip"><span class="validation-summary">${ICONS.alert}<span>${escapeHtml(loraState.error)}</span></span></div>`
+    : "";
+  const item = (loraState.items ?? []).find((entry) => entry.name === loraState.selectedName);
+  if (!item) {
+    return [
+      notice,
+      errBar,
+      `<div class="empty-state">`,
+      `<div class="empty-card">`,
+      `<h2>选择一个 LoRA 编辑元数据</h2>`,
+      `<p>从左侧选择任意 LoRA，补充用途说明、触发词与推荐强度；支持连续编辑多个后统一保存。</p>`,
+      `</div>`,
+      `</div>`,
+    ].join("");
+  }
+
+  const baseline = loraState.baselineMap?.get(item.name);
+  const itemDirty = baseline !== undefined && loraItemSnapshot(item) !== baseline;
+  const baseName = item.name.split(/[\\/]/).pop() || item.name;
+  const remoteBadge = item.existsRemote
+    ? `<span class="badge badge-ok">远端可用</span>`
+    : `<span class="badge badge-warn">远端不存在</span>`;
+
+  return [
+    `<div class="ws-header">`,
+    `<div class="ws-header-left">`,
+    `<h2 title="${escapeHtml(item.name)}">${escapeHtml(baseName)}</h2>`,
+    remoteBadge,
+    `<span id="lora-item-dirty" class="badge badge-warn"${itemDirty ? "" : " hidden"}>已修改</span>`,
+    `</div>`,
+    `<div class="ws-header-actions">`,
+    `<button type="button" id="btn-lora-reset-item" class="btn btn-sm" data-lora-action="reset-item"${itemDirty ? "" : " disabled"}>还原当前</button>`,
+    `</div>`,
+    `</div>`,
+    notice,
+    errBar,
+    `<div class="lora-detail-wrap">`,
+    `<div class="lora-detail-form">`,
+    `<div class="field-row">`,
+    `<label>完整文件名</label>`,
+    `<code class="lora-path-code">${escapeHtml(item.name)}</code>`,
+    `</div>`,
+    `<div class="field-row">`,
+    `<label for="lora-detail-description">说明（角色、画风或适用场景）</label>`,
+    `<textarea id="lora-detail-description" class="textarea-lg" rows="4" data-lora-detail-field="description" placeholder="说明该 LoRA 的风格、角色特征、底模适配或使用建议...">${escapeHtml(item.description)}</textarea>`,
+    `</div>`,
+    `<div class="field-row">`,
+    `<label for="lora-detail-triggers">触发词（逗号或换行分隔）</label>`,
+    `<textarea id="lora-detail-triggers" class="textarea-lg" rows="4" data-lora-detail-field="triggerText" placeholder="例如 siendfield, 1girl, silver hair">${escapeHtml(item.triggerText)}</textarea>`,
+    `</div>`,
+    `<div class="field-row">`,
+    `<label for="lora-detail-strength">推荐强度</label>`,
+    `<input id="lora-detail-strength" class="input-narrow" type="text" data-lora-detail-field="strengthText" autocomplete="off" placeholder="留空默认 1.0" value="${escapeHtml(item.strengthText)}">`,
+    `<span class="field-hint">模型或用户未显式指定强度时参考此数值。</span>`,
+    `</div>`,
+    `</div>`,
+    `</div>`,
+  ].join("\n");
 }
 
 /**
@@ -226,10 +398,6 @@ export function renderModal(modal) {
           ].join(""),
       `</div>`,
     ].join("");
-  }
-
-  if (modal.kind === "loras") {
-    return renderLorasModal(modal);
   }
 
   if (modal.kind === "unsaved") {
@@ -289,12 +457,19 @@ function renderWorkflowItem(item, selectedStem, dirtyStem) {
     ? `${errorCount} 个问题`
     : `${item.input_count ?? 0}入 · ${item.output_count ?? 0}出`;
   const countClass = errorCount ? "workflow-item-count is-err" : "workflow-item-count";
+  const rightBadge = status.badge
+    ? `<span class="badge ${status.badgeClass}">${status.badge}</span>`
+    : "";
 
   return [
     `<button type="button" class="${classes.join(" ")}" data-stem="${escapeHtml(item.stem)}">`,
     `<span class="workflow-item-top">`,
-    `<span class="workflow-item-name" title="${escapeHtml(item.stem)}">${dirtyDot}${escapeHtml(item.stem)}</span>`,
-    `<span class="badge ${status.className}">${status.label}</span>`,
+    `<span class="workflow-item-name" title="${escapeHtml(item.stem)}">`,
+    `<span class="status-dot ${status.dotClass}" title="${status.title}"></span>`,
+    dirtyDot,
+    `<span>${escapeHtml(item.stem)}</span>`,
+    `</span>`,
+    rightBadge,
     `</span>`,
     `<span class="workflow-item-bottom">`,
     `<span class="workflow-item-tool" title="${escapeHtml(toolLabel)}">${escapeHtml(toolLabel)}</span>`,
@@ -305,46 +480,45 @@ function renderWorkflowItem(item, selectedStem, dirtyStem) {
 }
 
 function workflowStatus(item) {
-  if (!item.has_workflow) return { className: "badge-err", label: "缺工作流" };
-  if (!item.has_contract) return { className: "badge-warn", label: "无契约" };
-  if (!item.ok) return { className: "badge-err", label: "异常" };
-  if (!item.model_visible) return { className: "badge-muted", label: "仅命令" };
-  return { className: "badge-ok", label: "模型可见" };
+  if (!item.has_workflow) {
+    return { dotClass: "status-dot-err", title: "缺少工作流文件", badge: "缺文件", badgeClass: "badge-err" };
+  }
+  if (!item.has_contract) {
+    return { dotClass: "status-dot-warn", title: "未配置契约", badge: "无契约", badgeClass: "badge-warn" };
+  }
+  if (!item.ok) {
+    return { dotClass: "status-dot-err", title: "契约异常", badge: "异常", badgeClass: "badge-err" };
+  }
+  if (!item.model_visible) {
+    return { dotClass: "status-dot-muted", title: "仅命令可用", badge: "", badgeClass: "" };
+  }
+  return { dotClass: "status-dot-ok", title: "模型可见", badge: "", badgeClass: "" };
 }
 
 function renderWorkspaceHeader(detail, draft, state) {
-  const remotePill = renderRemotePill(detail, state);
+  const remoteBtn = renderRemoteStatusButton(detail, state);
   const dirtyBadge = state.isDirty
-    ? `<span id="dirty-badge" class="badge badge-warn">未保存更改</span>`
-    : `<span id="dirty-badge" class="badge badge-warn" hidden>未保存更改</span>`;
-  const fileBadges = [
-    detail.has_workflow
-      ? `<span class="meta-pill">${escapeHtml(detail.stem)}.json</span>`
-      : `<span class="meta-pill is-missing">缺少 ${escapeHtml(detail.stem)}.json</span>`,
-    detail.has_contract
-      ? `<span class="meta-pill">${escapeHtml(detail.stem)}.tool.json</span>`
-      : `<span class="meta-pill is-muted">尚无 .tool.json</span>`,
-  ].join("");
-
+    ? `<span id="dirty-badge" class="badge badge-warn">未保存</span>`
+    : `<span id="dirty-badge" class="badge badge-warn" hidden>未保存</span>`;
+  const missingBadge = !detail.has_workflow
+    ? `<span class="badge badge-err">缺少 .json</span>`
+    : "";
   const menuOpen = state.moreMenuOpen ? "" : " hidden";
 
   return [
     `<div class="ws-header">`,
     `<div class="ws-header-left">`,
-    `<div class="ws-title-row">`,
     `<h2 title="${escapeHtml(detail.stem)}">${escapeHtml(detail.stem)}</h2>`,
     dirtyBadge,
-    remotePill,
-    `</div>`,
-    `<div class="ws-meta-row">${fileBadges}</div>`,
+    missingBadge,
     `</div>`,
     `<div class="ws-header-actions">`,
-    `<label class="switch-label header-switch" title="开启后该工作流对模型工具可用；关闭时仍可通过 /comfy run 手动调用">`,
+    `<label class="switch-label" title="开启后该工作流对模型工具可用；关闭时仍可通过 /comfy run 手动调用">`,
     `<input type="checkbox" class="switch-input" data-basic-field="model_visible"${draft.model_visible ? " checked" : ""}>`,
     `<span class="switch-track"></span>`,
     `<span class="switch-text">模型可见</span>`,
     `</label>`,
-    `<button type="button" class="btn btn-sm" data-action="check-remote" title="重新拉取 ComfyUI 节点定义并核对">${ICONS.refresh}<span>连接 ComfyUI 核对</span></button>`,
+    remoteBtn,
     `<button type="button" id="btn-revert" class="btn btn-sm" data-action="revert-draft"${state.isDirty ? "" : " disabled"}>还原</button>`,
     `<button type="button" class="btn btn-sm btn-primary" data-action="save-contract" title="保存工具契约 (Ctrl+S / Cmd+S)">保存契约</button>`,
     `<div class="dropdown-wrap">`,
@@ -362,25 +536,24 @@ function renderWorkspaceHeader(detail, draft, state) {
   ].join("");
 }
 
-function renderRemotePill(detail, state) {
+function renderRemoteStatusButton(detail, state) {
   if (!detail.has_workflow) return "";
   if (state.remoteStatus === "loading") {
-    return `<span class="badge badge-muted">正在获取节点定义...</span>`;
+    return `<button type="button" class="remote-status-btn" disabled>${ICONS.refresh}<span>核对中...</span></button>`;
   }
   const nodes = Array.isArray(detail.nodes) ? detail.nodes : [];
-  if (nodes.length === 0) return "";
   const withRemote = nodes.filter((n) => n.remote);
-  if (withRemote.length === 0) {
-    return `<span class="badge badge-muted">尚未核对远端节点</span>`;
+  if (nodes.length === 0 || withRemote.length === 0) {
+    return `<button type="button" class="remote-status-btn" data-action="check-remote" title="点击连接 ComfyUI 核对节点定义">${ICONS.refresh}<span>核对远端</span></button>`;
   }
   const failed = withRemote.filter((n) => n.remote.error);
   if (failed.length === withRemote.length) {
-    return `<span class="badge badge-warn" title="${escapeHtml(failed[0].remote.error)}">ComfyUI 离线（仅本地校验）</span>`;
+    return `<button type="button" class="remote-status-btn is-warn" data-action="check-remote" title="${escapeHtml(failed[0].remote.error)}（点击重试）">${ICONS.refresh}<span>ComfyUI 离线</span></button>`;
   }
   if (failed.length > 0) {
-    return `<span class="badge badge-warn">${failed.length} 个节点类型未核对</span>`;
+    return `<button type="button" class="remote-status-btn is-warn" data-action="check-remote" title="点击重新核对">${ICONS.refresh}<span>${failed.length} 节点未核对</span></button>`;
   }
-  return `<span class="badge badge-ok">远端节点已核对</span>`;
+  return `<button type="button" class="remote-status-btn is-ok" data-action="check-remote" title="远端节点已核对，点击重新拉取">${ICONS.refresh}<span>远端已核对</span></button>`;
 }
 
 function renderDeleteBanner(detail, state) {
@@ -413,11 +586,7 @@ function renderInlineConfirm(hint) {
 function renderValidationStrip(state) {
   const items = mergeValidationItems(state.localIssues, state.errors);
   if (items.length === 0) {
-    return (
-      `<div id="validation-strip" class="validation-strip is-ok">` +
-      `<span class="validation-summary">${ICONS.check}<span>契约校验通过</span></span>` +
-      `</div>`
-    );
+    return `<div id="validation-strip" hidden></div>`;
   }
   const expanded = state.validationExpanded !== false;
   const listHtml = expanded
@@ -436,7 +605,7 @@ function renderValidationStrip(state) {
     : "";
 
   return [
-    `<div id="validation-strip" class="validation-strip is-err">`,
+    `<div id="validation-strip" class="validation-strip">`,
     `<div class="validation-head">`,
     `<span class="validation-summary">${ICONS.alert}<span>发现 ${items.length} 个问题${items.some((i) => i.target) ? "（点击可定位）" : ""}</span></span>`,
     `<button type="button" class="link-btn" data-action="toggle-validation">${expanded ? "收起" : "展开详情"}</button>`,
@@ -458,7 +627,7 @@ function renderWorkspaceTabs(detail, state) {
     `<div class="ws-tabs-bar">`,
     `<div class="tabs">${tabHtml}</div>`,
     `<button type="button" class="btn btn-sm browser-toggle-btn${browserActive}" data-action="toggle-node-browser">`,
-    `${ICONS.nodes}<span>工作流节点浏览器</span><span class="pill-count">${nodeCount}</span>`,
+    `${ICONS.nodes}<span>节点浏览器</span><span class="pill-count">${nodeCount}</span>`,
     `</button>`,
     `</div>`,
   ].join("");
@@ -480,15 +649,13 @@ function renderBasicsSection(draft) {
     `<section class="section">`,
     `<div class="section-head"><h3>基础信息</h3></div>`,
     `<div class="section-body">`,
-    `<div class="grid-basics">`,
     `<div class="field-row">`,
     `<label for="contract-name">工具名称</label>`,
     `<input id="contract-name" type="text" data-basic-field="name" autocomplete="off" placeholder="例如 comfy_flux2_i2i" value="${escapeHtml(draft.name)}">`,
     `</div>`,
     `<div class="field-row">`,
     `<label for="contract-description">工具描述（供模型判断是否调用此工作流工具）</label>`,
-    `<input id="contract-description" type="text" data-basic-field="description" autocomplete="off" placeholder="说明适用场景、输入要求与产出效果" value="${escapeHtml(draft.description)}">`,
-    `</div>`,
+    `<textarea id="contract-description" rows="3" data-basic-field="description" placeholder="说明适用场景、输入要求与产出效果">${escapeHtml(draft.description)}</textarea>`,
     `</div>`,
     `</div>`,
     `</section>`,
@@ -515,7 +682,7 @@ function renderInputsSection(detail, draft, state) {
           ),
         )
         .join("\n")
-    : `<div class="empty-inline">还没有参数映射。可从右侧「工作流节点浏览器」一键挑选字段，或点击下方手动添加。</div>`;
+    : `<div class="empty-inline">还没有参数映射。可打开右上角「节点浏览器」挑选字段，或点击「手动添加」。</div>`;
 
   return [
     `<section class="section">`,
@@ -529,7 +696,6 @@ function renderInputsSection(detail, draft, state) {
       ? `<button type="button" class="link-btn" data-action="expand-all-inputs">全部展开</button>` +
         `<button type="button" class="link-btn" data-action="collapse-all-inputs">全部收起</button>`
       : "",
-    `<button type="button" class="btn btn-sm" data-action="open-node-browser-input">${ICONS.nodes}<span>从节点添加</span></button>`,
     `<button type="button" class="btn btn-sm" data-action="add-input">${ICONS.plus}<span>手动添加</span></button>`,
     `</div>`,
     `</div>`,
@@ -543,18 +709,25 @@ function renderInputRow(detail, row, index, total, expanded, hasIssue) {
   const node = findNode(detail.nodes, row.node);
   const fieldObj = node?.fields?.find((f) => f.name === row.field) ?? null;
   const remoteField = node?.remote?.fields?.[row.field] ?? null;
-  const origRaw = fieldObj ? formatRawValue(fieldObj) : "";
+  const orig = findOriginalFieldValue(detail.nodes, row.node, row.field);
   const classes = ["param-row"];
   if (expanded) classes.push("is-expanded");
   if (hasIssue) classes.push("has-error");
 
   const targetSummary =
     row.node && row.field ? `${row.node}.${row.field}` : "未绑定节点字段";
-  const visibilityTag = row.visible
-    ? `<span class="tag tag-vis">可见参数</span>`
-    : `<span class="tag tag-hidden">隐藏参数</span>`;
-  const reqTag =
-    row.visible && row.required ? `<span class="tag tag-req">必填</span>` : "";
+  let valuePreview = "";
+  let valueTitle = "";
+  if (row.hasDefault && supportsDefaultValue(row.type)) {
+    valuePreview = row.type === "string" ? JSON.stringify(row.defaultText) : String(row.defaultText);
+    valueTitle = `已覆盖默认值: ${valuePreview}`;
+  } else if (fieldObj) {
+    valuePreview = formatRawValue(fieldObj);
+    valueTitle = `工作流原值: ${valuePreview}`;
+  }
+
+  const hiddenTag = !row.visible ? `<span class="tag tag-hidden">隐藏</span>` : "";
+  const reqTag = row.visible && row.required ? `<span class="tag tag-req">必填</span>` : "";
   const errTag = hasIssue ? `<span class="tag tag-err">待完善</span>` : "";
 
   const summary = [
@@ -563,10 +736,10 @@ function renderInputRow(detail, row, index, total, expanded, hasIssue) {
     `<span class="param-key${row.key ? "" : " is-empty"}">${escapeHtml(row.key || `未命名参数 #${index + 1}`)}</span>`,
     `<span class="tag tag-type">${escapeHtml(row.type)}</span>`,
     `<span class="param-target" title="${escapeHtml(targetSummary)}">${escapeHtml(targetSummary)}</span>`,
-    origRaw
-      ? `<span class="param-orig" title="工作流原值: ${escapeHtml(origRaw)}">${escapeHtml(origRaw)}</span>`
+    valuePreview
+      ? `<span class="param-orig${row.hasDefault ? " is-override" : ""}" title="${escapeHtml(valueTitle)}">${escapeHtml(valuePreview)}</span>`
       : "",
-    `<span class="param-tags">${errTag}${visibilityTag}${reqTag}</span>`,
+    `<span class="param-tags">${errTag}${hiddenTag}${reqTag}</span>`,
     `<span class="param-row-actions">`,
     `<button type="button" class="icon-btn" data-action="move-input-up" title="上移"${index === 0 ? " disabled" : ""}>${ICONS.up}</button>`,
     `<button type="button" class="icon-btn" data-action="move-input-down" title="下移"${index === total - 1 ? " disabled" : ""}>${ICONS.down}</button>`,
@@ -579,41 +752,38 @@ function renderInputRow(detail, row, index, total, expanded, hasIssue) {
     return `<div class="${classes.join(" ")}" data-input-index="${index}">${summary}</div>`;
   }
 
-  const contextHtml = renderFieldContextBar(fieldObj, remoteField);
-
   return [
     `<div class="${classes.join(" ")}" data-input-index="${index}">`,
     summary,
     `<div class="param-detail">`,
-    `<div class="grid-3">`,
+    `<div class="grid-2">`,
     renderTextRow(id("key"), "参数名", 'data-input-field="key"', row.key, "如 prompt / seed"),
     renderSelectRow(id("type"), "类型", 'data-input-field="type"', renderOptions(INPUT_TYPES, row.type)),
-    renderSelectRow(id("node"), "映射节点", 'data-input-field="node"', renderNodeOptions(detail.nodes, row.node, false)),
     `</div>`,
     `<div class="grid-2">`,
+    renderSelectRow(id("node"), "映射节点", 'data-input-field="node"', renderNodeOptions(detail.nodes, row.node, false)),
     renderSelectRow(id("field"), "映射字段", 'data-input-field="field"', renderFieldOptions(node?.fields, row.field)),
-    renderTextRow(
-      id("description"),
-      "参数描述（模型可见）",
-      'data-input-field="description"',
-      row.description,
-      "说明该参数的含义与格式；可选时可交代省略后使用工作流原值",
-    ),
     `</div>`,
-    contextHtml,
+    `<div class="field-row">`,
+    `<label for="${id("description")}">参数描述</label>`,
+    `<textarea id="${id("description")}" rows="2" data-input-field="description" placeholder="说明参数含义与格式">${escapeHtml(row.description)}</textarea>`,
+    `</div>`,
+    renderDefaultField(row, orig, id),
     `<div class="switch-bar">`,
     `<label class="switch-label">`,
     `<input id="${id("visible")}" type="checkbox" class="switch-input" data-input-field="visible"${row.visible ? " checked" : ""}>`,
     `<span class="switch-track"></span>`,
-    `<span class="switch-text">可见参数（出现在模型工具契约中）</span>`,
+    `<span class="switch-text">可见参数（暴露给模型与手动命令）</span>`,
     `</label>`,
-    `<label class="switch-label${row.visible ? "" : " is-disabled"}">`,
-    `<input id="${id("required")}" type="checkbox" class="switch-input" data-input-field="required"${row.required ? " checked" : ""}${row.visible ? "" : " disabled"}>`,
-    `<span class="switch-track"></span>`,
-    `<span class="switch-text">必填</span>`,
-    `</label>`,
+    row.visible
+      ? `<label class="switch-label">` +
+        `<input id="${id("required")}" type="checkbox" class="switch-input" data-input-field="required"${row.required ? " checked" : ""}>` +
+        `<span class="switch-track"></span>` +
+        `<span class="switch-text">必填</span>` +
+        `</label>`
+      : "",
     `</div>`,
-    renderInputConstraints(row, id),
+    row.visible ? renderInputConstraints(row, remoteField, id) : "",
     `</div>`,
     `</div>`,
   ]
@@ -621,66 +791,158 @@ function renderInputRow(detail, row, index, total, expanded, hasIssue) {
     .join("\n");
 }
 
-function renderFieldContextBar(fieldObj, remoteField) {
-  const parts = [];
-  if (fieldObj) {
-    parts.push(`<span class="ctx-item"><strong>工作流原值</strong>：<code>${escapeHtml(formatRawValue(fieldObj))}</code></span>`);
+function renderDefaultField(row, orig, id) {
+  if (!supportsDefaultValue(row.type)) return "";
+
+  const statusHtml = row.hasDefault
+    ? `<span class="tag tag-override" data-default-status="true">已覆盖原值</span>`
+    : `<span class="muted-text" data-default-status="true">${orig.exists ? "当前为工作流原值" : "未设置默认值"}</span>`;
+  const resetBtn = `<button type="button" class="link-btn" data-action="reset-input-default"${row.hasDefault ? "" : " hidden"}>重置为原值</button>`;
+
+  let controlHtml = "";
+  let hintHtml = "";
+  if (row.type === "string") {
+    controlHtml = `<textarea id="${id("defaultText")}" rows="2" data-input-field="defaultText" placeholder="留空即空字符串；支持 %date:yyyy-MM-dd% 等时间占位符">${escapeHtml(row.defaultText)}</textarea>`;
+    hintHtml = `<span class="field-hint">优先级：调用传参 &gt; 默认值 &gt; 工作流原值。字符串支持 %date:yyyy-MM-dd% / %date:HHmmss%。</span>`;
+  } else if (row.type === "boolean") {
+    const val = String(row.defaultText) === "true" ? "true" : "false";
+    controlHtml =
+      `<select id="${id("defaultText")}" class="input-narrow" data-input-field="defaultText">` +
+      `<option value="true"${val === "true" ? " selected" : ""}>true</option>` +
+      `<option value="false"${val === "false" ? " selected" : ""}>false</option>` +
+      `</select>`;
+  } else {
+    controlHtml = `<input id="${id("defaultText")}" class="input-narrow" type="number" step="any" data-input-field="defaultText" value="${escapeHtml(row.defaultText)}">`;
   }
-  if (remoteField) {
-    const hints = [];
-    if (remoteField.suggested_type) hints.push(remoteField.suggested_type);
-    if (remoteField.minimum !== undefined && remoteField.minimum !== null) {
-      hints.push(`min ${remoteField.minimum}`);
-    }
-    if (remoteField.maximum !== undefined && remoteField.maximum !== null) {
-      hints.push(`max ${remoteField.maximum}`);
-    }
-    if (Array.isArray(remoteField.enum) && remoteField.enum.length > 0) {
-      hints.push(`${remoteField.enum.length} 个枚举值`);
-    }
-    parts.push(
-      `<span class="ctx-item"><strong>ComfyUI 节点定义</strong>：<code>${escapeHtml(hints.join(" · ") || "无额外约束")}</code></span>`,
-    );
-  }
-  if (parts.length === 0) return "";
-  const syncBtn = remoteField
-    ? `<button type="button" class="btn btn-sm" data-action="apply-remote-field">同步远端约束</button>`
-    : "";
-  return `<div class="field-context"><div class="field-context-info">${parts.join("")}</div>${syncBtn}</div>`;
+
+  return [
+    `<div class="field-row" data-default-wrap="true">`,
+    `<div class="field-label-row">`,
+    `<label for="${id("defaultText")}">默认值</label>`,
+    `<span class="section-actions">${statusHtml}${resetBtn}</span>`,
+    `</div>`,
+    controlHtml,
+    hintHtml,
+    `</div>`,
+  ].join("");
 }
 
-function renderInputConstraints(row, id) {
-  if (row.type === "string") {
-    const templateRow = row.visible
-      ? ""
-      : renderTextRow(
-          id("valueTemplate"),
-          "隐藏参数值模板（可选，支持 %date:yyyy-MM-dd%）",
-          'data-input-field="valueTemplate"',
-          row.valueTemplate,
-          "例如 output/%date:yyyy-MM-dd%/img",
-        );
-    return [
-      templateRow,
-      `<div class="grid-3">`,
-      renderLimitField(id("minLength"), "最小长度", "minLength", row.minLength),
-      renderLimitField(id("maxLength"), "最大长度", "maxLength", row.maxLength),
-      renderEnumField(id("enumText"), row.enumText),
-      `</div>`,
-    ]
-      .filter(Boolean)
-      .join("\n");
+function renderInputConstraints(row, remoteField, id) {
+  if (row.type !== "string" && row.type !== "integer" && row.type !== "number") {
+    return "";
   }
-  if (row.type === "integer" || row.type === "number") {
-    return [
-      `<div class="grid-3">`,
-      renderLimitField(id("minimum"), "最小值", "minimum", row.minimum),
-      renderLimitField(id("maximum"), "最大值", "maximum", row.maximum),
-      renderEnumField(id("enumText"), row.enumText),
-      `</div>`,
-    ].join("\n");
+  const summary = summarizeRowConstraints(row);
+  const remoteSummary = summarizeRemoteFieldDetail(remoteField);
+  const remoteRow = remoteField
+    ? `<div class="remote-sync-row">` +
+      `<span>ComfyUI 节点定义：<code>${escapeHtml(remoteSummary)}</code></span>` +
+      `<button type="button" class="btn btn-xs" data-action="apply-remote-field">同步远端约束</button>` +
+      `</div>`
+    : "";
+
+  const limitsHtml =
+    row.type === "string"
+      ? `<div class="grid-2">` +
+        renderLimitField(id("minLength"), "最小长度", "minLength", row.minLength) +
+        renderLimitField(id("maxLength"), "最大长度", "maxLength", row.maxLength) +
+        `</div>`
+      : `<div class="grid-2">` +
+        renderLimitField(id("minimum"), "最小值", "minimum", row.minimum) +
+        renderLimitField(id("maximum"), "最大值", "maximum", row.maximum) +
+        `</div>`;
+
+  return [
+    `<details class="constraints-box">`,
+    `<summary class="constraints-summary">`,
+    `<span class="constraints-summary-left">${ICONS.chevron}<span>高级约束</span></span>`,
+    `<span class="muted-text">${escapeHtml(summary || "未设置")}</span>`,
+    `</summary>`,
+    `<div class="constraints-body">`,
+    remoteRow,
+    limitsHtml,
+    renderEnumField(id("enumText"), row.enumText),
+    `</div>`,
+    `</details>`,
+  ].join("\n");
+}
+
+function summarizeRemoteFieldDetail(remoteField) {
+  if (!remoteField) return "";
+  const hints = [];
+  if (remoteField.suggested_type) hints.push(remoteField.suggested_type);
+  if (remoteField.minimum !== undefined && remoteField.minimum !== null) {
+    hints.push(`min ${remoteField.minimum}`);
   }
-  return "";
+  if (remoteField.maximum !== undefined && remoteField.maximum !== null) {
+    hints.push(`max ${remoteField.maximum}`);
+  }
+  if (Array.isArray(remoteField.enum) && remoteField.enum.length > 0) {
+    hints.push(`${remoteField.enum.length} 个枚举值`);
+  }
+  return hints.join(" · ") || "无额外约束";
+}
+
+function renderLorasSection(detail, draft) {
+  const rows = Array.isArray(draft.loras) ? draft.loras : [];
+  const rowsHtml = rows.length
+    ? rows.map((row, index) => renderLoraRow(detail, row, index)).join("\n")
+    : `<div class="empty-inline">可选配置：为工作流绑定一个或多个 LoRA 节点（支持 Power Lora Loader、LoraLoaderModelOnly、LoraLoader）。</div>`;
+
+  return [
+    `<section class="section">`,
+    `<div class="section-head">`,
+    `<div class="section-title-group">`,
+    `<h3>LoRA 映射</h3>`,
+    `<span class="pill-count">${rows.length}</span>`,
+    `</div>`,
+    `<div class="section-actions">`,
+    `<button type="button" class="btn btn-sm" data-action="add-lora">${ICONS.plus}<span>添加挂载点</span></button>`,
+    `</div>`,
+    `</div>`,
+    `<div class="mapping-list">${rowsHtml}</div>`,
+    `</section>`,
+  ].join("\n");
+}
+
+function renderLoraRow(detail, row, index) {
+  const id = (suffix) => `lora-${index}-${suffix}`;
+  const nodes = Array.isArray(detail.nodes) ? detail.nodes : [];
+  const supported = nodes.filter((node) => node.lora_supported);
+  const options = ['<option value="">请选择 LoRA 节点</option>'];
+  const seen = new Set();
+  for (const node of supported) {
+    seen.add(node.id);
+    const selected = row.node === node.id ? " selected" : "";
+    options.push(
+      `<option value="${escapeHtml(node.id)}"${selected}>#${escapeHtml(node.id)} ${escapeHtml(node.title)} (${escapeHtml(node.class_type)})</option>`,
+    );
+  }
+  if (row.node && !seen.has(row.node)) {
+    options.push(
+      `<option value="${escapeHtml(row.node)}" selected>#${escapeHtml(row.node)} (非支持节点或已移除)</option>`,
+    );
+  }
+
+  return [
+    `<div class="output-row" data-lora-index="${index}">`,
+    `<div class="output-row-head">`,
+    `<span class="output-row-title">LoRA 挂载点 #${index + 1}</span>`,
+    `<button type="button" class="icon-btn is-danger" data-action="remove-lora" title="删除 LoRA 挂载点">${ICONS.trash}</button>`,
+    `</div>`,
+    `<div class="grid-2">`,
+    renderTextRow(id("key"), "挂载点名", 'data-lora-field="key"', row.key, "如 main / high_noise"),
+    renderSelectRow(id("node"), "目标节点", 'data-lora-field="node"', options.join("")),
+    `</div>`,
+    `<div class="field-row">`,
+    `<label for="${id("description")}">说明</label>`,
+    `<textarea id="${id("description")}" rows="2" data-lora-field="description" placeholder="说明该挂载点负责的角色、画风或阶段">${escapeHtml(row.description)}</textarea>`,
+    `</div>`,
+    `<div class="field-row">`,
+    `<label for="${id("allowText")}">允许范围（逗号或换行分隔，留空=全部）</label>`,
+    `<textarea id="${id("allowText")}" rows="2" data-lora-field="allowText" placeholder="例如 anima/*, style/*">${escapeHtml(row.allowText)}</textarea>`,
+    `</div>`,
+    `</div>`,
+  ].join("\n");
 }
 
 function renderOutputsSection(detail, draft) {
@@ -698,7 +960,6 @@ function renderOutputsSection(detail, draft) {
     `<span class="pill-count">${draft.outputs.length}</span>`,
     `</div>`,
     `<div class="section-actions">`,
-    `<button type="button" class="btn btn-sm" data-action="open-node-browser-output">${ICONS.nodes}<span>从输出节点添加</span></button>`,
     `<button type="button" class="btn btn-sm" data-action="add-output">${ICONS.plus}<span>手动添加</span></button>`,
     `</div>`,
     `</div>`,
@@ -720,9 +981,11 @@ function renderOutputRow(detail, row, index) {
     `<span class="output-row-title">输出 #${index + 1}</span>`,
     `<button type="button" class="icon-btn is-danger" data-action="remove-output" title="删除输出映射">${ICONS.trash}</button>`,
     `</div>`,
-    `<div class="grid-4">`,
+    `<div class="grid-2">`,
     renderTextRow(id("key"), "产物名", 'data-output-field="key"', row.key, "如 image / video"),
     renderSelectRow(id("type"), "产物类型", 'data-output-field="type"', renderOptions(OUTPUT_TYPES, row.type)),
+    `</div>`,
+    `<div class="grid-2">`,
     renderSelectRow(id("node"), "输出节点", 'data-output-field="node"', renderNodeOptions(detail.nodes, row.node, true)),
     `<div class="field-row">`,
     `<label for="${id("field")}">输出字段</label>`,
@@ -783,13 +1046,13 @@ function renderNodeBrowser(detail, draft, state) {
   return [
     `<aside class="node-browser" aria-label="工作流节点浏览器">`,
     `<div class="browser-head">`,
-    `<div class="browser-title"><h4>工作流节点浏览器</h4><span class="muted-text">点击字段直接添加到契约</span></div>`,
+    `<div class="browser-title"><h4>节点浏览器</h4><span class="muted-text">点击字段直接添加到契约</span></div>`,
     `<button type="button" class="icon-btn" data-action="close-node-browser" aria-label="关闭节点浏览器">${ICONS.close}</button>`,
     `</div>`,
     `<div class="browser-controls">`,
     `<input type="search" class="search-input" data-browser-search="true" placeholder="搜索节点 ID、标题、类型或字段..." autocomplete="off" value="${escapeHtml(state.browserSearch ?? "")}">`,
     `<div class="filter-row">${filterTabs}</div>`,
-    `<label class="switch-label switch-compact">`,
+    `<label class="switch-label">`,
     `<input type="checkbox" class="switch-input" data-browser-links="true"${showLinks ? " checked" : ""}>`,
     `<span class="switch-track"></span>`,
     `<span class="switch-text">显示节点连线字段</span>`,
@@ -808,7 +1071,7 @@ function renderBrowserNodeCard(node, showLinks, mappedInputs, mappedOutputs, que
   if (mappedOutKey) {
     outAction = `<span class="tag tag-mapped">已设输出: ${escapeHtml(mappedOutKey)}</span>`;
   } else if (isOut || filter === "output" || filter === "all") {
-    outAction = `<button type="button" class="btn btn-xs${isOut ? " btn-primary" : ""}" data-action="browser-add-output" data-node-id="${escapeHtml(node.id)}">${ICONS.plus}<span>设为输出映射</span></button>`;
+    outAction = `<button type="button" class="btn btn-xs${isOut ? " btn-primary" : ""}" data-action="browser-add-output" data-node-id="${escapeHtml(node.id)}">${ICONS.plus}<span>设为输出</span></button>`;
   }
 
   const fields = (node.fields ?? []).filter((f) => {
@@ -884,7 +1147,7 @@ function summarizeRemoteField(remote) {
 }
 
 function renderInspectPanel(detail, draft, state) {
-  const localPreview = buildInspectPreview(draft);
+  const localPreview = buildInspectPreview(draft, detail.nodes);
   const schemaObj = state.inspectPreview ?? {
     name: localPreview.name,
     description: localPreview.description,
@@ -895,12 +1158,13 @@ function renderInspectPanel(detail, draft, state) {
     : "";
 
   const paramRows = localPreview.visibleRows.length
-    ? `<table class="preview-table"><thead><tr><th>参数名</th><th>类型</th><th>必填</th><th>约束</th><th>模型看到的描述</th></tr></thead><tbody>${localPreview.visibleRows
+    ? `<table class="preview-table"><thead><tr><th>参数名</th><th>类型</th><th>必填</th><th>默认值</th><th>约束</th><th>模型看到的描述</th></tr></thead><tbody>${localPreview.visibleRows
         .map(
           (r) =>
             `<tr><td><code>${escapeHtml(r.key)}</code></td>` +
             `<td><span class="tag tag-type">${escapeHtml(r.type)}</span></td>` +
             `<td>${r.required ? '<span class="tag tag-req">是</span>' : '<span class="muted-text">否</span>'}</td>` +
+            `<td class="muted-text"><code>${escapeHtml(r.defaultValue || "—")}</code></td>` +
             `<td class="muted-text">${escapeHtml(r.constraints || "—")}</td>` +
             `<td>${escapeHtml(r.description || "（未填写描述）")}</td></tr>`,
         )
@@ -1026,7 +1290,7 @@ function renderEnumField(elementId, value) {
   return [
     `<div class="field-row">`,
     `<label for="${elementId}">枚举值（每行一个）</label>`,
-    `<textarea id="${elementId}" rows="2" data-input-field="enumText" placeholder="每行填一个允许值">${escapeHtml(value)}</textarea>`,
+    `<textarea id="${elementId}" rows="3" data-input-field="enumText" placeholder="每行填一个允许值">${escapeHtml(value)}</textarea>`,
     `</div>`,
   ].join("");
 }
@@ -1084,117 +1348,4 @@ function isOutputNode(node) {
 function findNode(nodes, nodeId) {
   const list = Array.isArray(nodes) ? nodes : [];
   return list.find((node) => String(node.id) === String(nodeId)) ?? null;
-}
-
-
-function renderLorasSection(detail, draft) {
-  const rows = Array.isArray(draft.loras) ? draft.loras : [];
-  const rowsHtml = rows.length
-    ? rows.map((row, index) => renderLoraRow(detail, row, index)).join("\n")
-    : `<div class="empty-inline">可选配置：为工作流绑定一个或多个 LoRA 节点（支持 Power Lora Loader、LoraLoaderModelOnly、LoraLoader）。</div>`;
-
-  return [
-    `<section class="section">`,
-    `<div class="section-head">`,
-    `<div class="section-title-group">`,
-    `<h3>LoRA 映射</h3>`,
-    `<span class="pill-count">${rows.length}</span>`,
-    `</div>`,
-    `<div class="section-actions">`,
-    `<button type="button" class="btn btn-sm" data-action="add-lora">${ICONS.plus}<span>添加挂载点</span></button>`,
-    `</div>`,
-    `</div>`,
-    `<div class="mapping-list">${rowsHtml}</div>`,
-    `</section>`,
-  ].join("\n");
-}
-
-function renderLoraRow(detail, row, index) {
-  const id = (suffix) => `lora-${index}-${suffix}`;
-  const nodes = Array.isArray(detail.nodes) ? detail.nodes : [];
-  const supported = nodes.filter((node) => node.lora_supported);
-  const options = ['<option value="">请选择 LoRA 节点</option>'];
-  const seen = new Set();
-  for (const node of supported) {
-    seen.add(node.id);
-    const selected = row.node === node.id ? " selected" : "";
-    options.push(
-      `<option value="${escapeHtml(node.id)}"${selected}>#${escapeHtml(node.id)} ${escapeHtml(node.title)} (${escapeHtml(node.class_type)})</option>`,
-    );
-  }
-  if (row.node && !seen.has(row.node)) {
-    options.push(
-      `<option value="${escapeHtml(row.node)}" selected>#${escapeHtml(row.node)} (非支持节点或已移除)</option>`,
-    );
-  }
-
-  return [
-    `<div class="output-row" data-lora-index="${index}">`,
-    `<div class="output-row-head">`,
-    `<span class="output-row-title">LoRA 挂载点 #${index + 1}</span>`,
-    `<button type="button" class="icon-btn is-danger" data-action="remove-lora" title="删除 LoRA 挂载点">${ICONS.trash}</button>`,
-    `</div>`,
-    `<div class="grid-4">`,
-    renderTextRow(id("key"), "挂载点名", 'data-lora-field="key"', row.key, "如 main / high_noise"),
-    renderTextRow(id("description"), "说明", 'data-lora-field="description"', row.description, "用途说明"),
-    renderSelectRow(id("node"), "目标节点", 'data-lora-field="node"', options.join("")),
-    renderTextRow(id("allowText"), "允许范围（逗号分隔，留空=全部）", 'data-lora-field="allowText"', row.allowText, "如 anima/*"),
-    `</div>`,
-    `</div>`,
-  ].join("\n");
-}
-
-function renderLorasModal(modal) {
-  const filtered = filterLorasModalItems(modal.items, modal.query);
-
-  const statusNotice = modal.loading
-    ? `<p class="muted-text">正在读取远端 LoRA 列表与元数据...</p>`
-    : !modal.remoteAvailable && modal.remoteError
-      ? `<p class="inline-error">远端 ComfyUI 暂不可达（${escapeHtml(modal.remoteError)}），以下仅显示已保存的本地元数据。</p>`
-      : "";
-
-  const rowsHtml = modal.loading
-    ? ""
-    : filtered.length
-      ? filtered
-          .map(({ item, index }) => {
-            const badge = item.existsRemote
-              ? ""
-              : `<span class="muted-text">（远端不存在）</span>`;
-            return [
-              `<div class="output-row" data-lora-meta-index="${index}">`,
-              `<div class="output-row-head">`,
-              `<code class="output-row-title">${escapeHtml(item.name)}</code>${badge}`,
-              `</div>`,
-              `<div class="grid-3">`,
-              `<div class="field-row"><label>说明</label><input type="text" data-lora-meta-field="description" placeholder="角色、画风或用途说明" value="${escapeHtml(item.description)}"></div>`,
-              `<div class="field-row"><label>触发词（逗号分隔）</label><input type="text" data-lora-meta-field="triggerText" placeholder="如 siendfield, 1girl" value="${escapeHtml(item.triggerText)}"></div>`,
-              `<div class="field-row"><label>推荐强度</label><input type="text" data-lora-meta-field="strengthText" placeholder="默认 1.0" value="${escapeHtml(item.strengthText)}"></div>`,
-              `</div>`,
-              `</div>`,
-            ].join("\n");
-          })
-          .join("\n")
-      : `<div class="empty-inline">没有匹配的 LoRA 记录。</div>`;
-
-  return [
-    `<div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="modal-title">`,
-    `<div class="modal-head">`,
-    `<h2 id="modal-title">全局 LoRA 元数据</h2>`,
-    `<button type="button" class="icon-btn" data-modal-action="close" aria-label="关闭">${ICONS.close}</button>`,
-    `</div>`,
-    `<div class="modal-body">`,
-    `<div class="field-row">`,
-    `<input id="lora-meta-search" type="search" placeholder="搜索 LoRA 文件名、说明或触发词..." value="${escapeHtml(modal.query ?? "")}">`,
-    `</div>`,
-    statusNotice,
-    modal.error ? `<p class="inline-error">${escapeHtml(modal.error)}</p>` : "",
-    `<div class="lora-meta-list">${rowsHtml}</div>`,
-    `<div class="modal-foot">`,
-    `<button type="button" class="btn" data-modal-action="close">取消</button>`,
-    `<button type="button" class="btn btn-primary" data-modal-action="save-loras"${modal.loading || modal.saving ? " disabled" : ""}>${modal.saving ? "保存中..." : "保存全部"}</button>`,
-    `</div>`,
-    `</div>`,
-    `</div>`,
-  ].join("\n");
 }

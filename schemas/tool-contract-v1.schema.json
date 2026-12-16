@@ -130,10 +130,7 @@
         "maximum": {
           "type": "number"
         },
-        "value_template": {
-          "type": "string",
-          "minLength": 1
-        }
+        "default": {}
       },
       "allOf": [
         {
@@ -155,7 +152,10 @@
                 }
               },
               "minimum": false,
-              "maximum": false
+              "maximum": false,
+              "default": {
+                "type": "string"
+              }
             }
           }
         },
@@ -185,7 +185,9 @@
               "maximum": {
                 "type": "integer"
               },
-              "value_template": false
+              "default": {
+                "type": "integer"
+              }
             }
           }
         },
@@ -209,7 +211,9 @@
               },
               "minLength": false,
               "maxLength": false,
-              "value_template": false
+              "default": {
+                "type": "number"
+              }
             }
           }
         },
@@ -231,7 +235,9 @@
               "maxLength": false,
               "minimum": false,
               "maximum": false,
-              "value_template": false
+              "default": {
+                "type": "boolean"
+              }
             }
           }
         },
@@ -258,7 +264,7 @@
               "maxLength": false,
               "minimum": false,
               "maximum": false,
-              "value_template": false
+              "default": false
             }
           }
         }

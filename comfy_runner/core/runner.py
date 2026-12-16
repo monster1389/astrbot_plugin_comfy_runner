@@ -49,7 +49,7 @@ from .workflows import (
     ToolContract,
     apply_arguments,
     contract_view,
-    expand_value_template,
+    expand_date_template,
     extract_execution_result,
     load_verified_graph,
     validate_arguments,
@@ -760,8 +760,11 @@ class WorkflowRunner:
         values = dict(arguments)
         now = datetime.now()
         for name, parameter in contract.inputs.items():
-            if parameter.value_template is not None:
-                values[name] = expand_value_template(parameter.value_template, now)
+            if name not in values and parameter.default is not None:
+                default_value = parameter.default
+                if isinstance(default_value, str):
+                    default_value = expand_date_template(default_value, now)
+                values[name] = default_value
                 continue
             if not parameter.is_reference or name not in arguments:
                 continue

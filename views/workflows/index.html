@@ -4,59 +4,90 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <title>工作流与映射规则</title>
+    <title>工作流与工具契约</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="topbar-left">
-        <div class="topbar-heading">
-          <h1>工作流与工具契约</h1>
-          <span id="summary-stats" class="summary-stats">加载中...</span>
-        </div>
-        <div id="workflow-dir-wrap" class="dir-pill" title="">
-          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.17a1.5 1.5 0 0 1 1.06.44l.83.83c.14.14.33.23.53.23H13A1.5 1.5 0 0 1 14.5 5v7.5A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5v-9Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-          </svg>
-          <code id="workflow-dir">读取中</code>
-        </div>
+        <nav class="view-switch" role="tablist" aria-label="主视图切换">
+          <button
+            id="nav-workflows"
+            type="button"
+            class="view-switch-btn is-active"
+            data-view="workflows"
+            role="tab"
+            aria-selected="true"
+          >
+            <span>工作流</span>
+            <span id="nav-workflows-count" class="nav-count">0</span>
+          </button>
+          <button
+            id="nav-loras"
+            type="button"
+            class="view-switch-btn"
+            data-view="loras"
+            role="tab"
+            aria-selected="false"
+          >
+            <span>LoRA 元数据</span>
+            <span id="nav-loras-dirty" class="dirty-dot" hidden title="有未保存更改"></span>
+          </button>
+        </nav>
       </div>
       <div class="topbar-actions">
         <input id="upload-input" type="file" accept=".json" hidden />
-        <button id="btn-loras" type="button" class="btn">
-          <span>LoRA 元数据</span>
-        </button>
-        <button id="btn-check-remote" type="button" class="btn">
-          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.66M13.5 2.5v2.75h-2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span>全部远端核对</span>
-        </button>
-        <button id="btn-import" type="button" class="btn btn-primary">
-          <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M8 10V2.5M8 2.5L5 5.5M8 2.5L11 5.5M2.5 11v1.5A1.5 1.5 0 0 0 4 14h8a1.5 1.5 0 0 0 1.5-1.5V11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span>导入工作流</span>
-        </button>
+        <div id="topbar-actions-workflows" class="topbar-action-group">
+          <button id="btn-import" type="button" class="btn btn-primary">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 10V2.5M8 2.5L5 5.5M8 2.5L11 5.5M2.5 11v1.5A1.5 1.5 0 0 0 4 14h8a1.5 1.5 0 0 0 1.5-1.5V11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>导入工作流</span>
+          </button>
+        </div>
+        <div id="topbar-actions-loras" class="topbar-action-group" hidden>
+          <button id="btn-lora-refresh" type="button" class="btn">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.66M13.5 2.5v2.75h-2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>刷新远端列表</span>
+          </button>
+          <button id="btn-lora-save" type="button" class="btn btn-primary" disabled>
+            <span>保存更改</span>
+          </button>
+        </div>
       </div>
     </header>
 
     <div id="global-toast" class="toast" hidden role="status" aria-live="polite"></div>
 
-    <main class="layout">
+    <main id="view-workflows" class="layout">
       <aside class="sidebar">
-        <div class="search-box">
-          <svg class="icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
-            <path d="M10.5 10.5L13.8 13.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-          </svg>
-          <input
-            id="search-input"
-            class="search-input"
-            type="search"
-            placeholder="搜索工作流、工具名或描述..."
-            autocomplete="off"
-          />
+        <div class="sidebar-search-row">
+          <div class="search-box">
+            <svg class="icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M10.5 10.5L13.8 13.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="搜索工作流、工具名或描述..."
+              autocomplete="off"
+            />
+          </div>
+          <button
+            id="btn-check-remote"
+            type="button"
+            class="icon-btn sidebar-refresh-btn"
+            title="全部远端核对"
+            aria-label="全部远端核对"
+          >
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.66M13.5 2.5v2.75h-2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
         </div>
         <div id="status-filters" class="filter-row" role="tablist" aria-label="按状态筛选"></div>
         <div id="workflow-list" class="workflow-list"></div>
@@ -72,6 +103,35 @@
             <h2>选择一个工作流开始配置</h2>
             <p>从左侧列表挑选工作流，或将 ComfyUI API 格式的 <code>.json</code> 文件直接拖入页面导入。</p>
             <button type="button" class="btn btn-primary" data-empty-import="true">导入工作流</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-loras" class="layout" hidden>
+      <aside class="sidebar">
+        <div class="search-box">
+          <svg class="icon search-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10.5 10.5L13.8 13.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <input
+            id="lora-search-input"
+            class="search-input"
+            type="search"
+            placeholder="搜索 LoRA 名称、说明或触发词..."
+            autocomplete="off"
+          />
+        </div>
+        <div id="lora-status-filters" class="filter-row" role="tablist" aria-label="按 LoRA 状态筛选"></div>
+        <div id="lora-list" class="workflow-list"></div>
+      </aside>
+
+      <section id="lora-workspace" class="workspace">
+        <div class="empty-state">
+          <div class="empty-card">
+            <h2>选择一个 LoRA 编辑元数据</h2>
+            <p>为常用 LoRA 补充说明、触发词和推荐强度，方便模型在调用时准确检索与搭配。</p>
           </div>
         </div>
       </section>

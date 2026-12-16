@@ -334,14 +334,15 @@ def test_concurrency_limit_rejects_and_releases_after_timeout(tmp_path, monkeypa
     assert len(server.submissions) == 2
 
 
-def test_hidden_value_template_expands_date_on_submit(tmp_path, monkeypatch):
-    """隐藏参数的日期模板在提交副本时展开，不改工作流文件且不暴露给模型。"""
+def test_default_override_precedence_and_date_expansion(tmp_path, monkeypatch):
+    """参数取值遵循 传参 > default > 工作流原值，且字符串 default 展开日期。"""
     contract = json.loads(json.dumps(CONTRACT))
+    contract["inputs"]["seed"]["default"] = 42
     contract["inputs"]["prefix"] = {
         "type": "string",
         "description": "文件前缀",
         "visible": False,
-        "value_template": "comfy/%date:yyyy-MM-dd%/out",
+        "default": "comfy/%date:yyyy-MM-dd%/out",
         "target": {"node": "3", "field": "filename_prefix"},
     }
     workflow = json.loads(json.dumps(WORKFLOW))
@@ -349,8 +350,11 @@ def test_hidden_value_template_expands_date_on_submit(tmp_path, monkeypatch):
     plugin, server = setup(tmp_path, monkeypatch, contract=contract, workflow=workflow)
 
     execute(plugin, params={"prompt": "猫"})
+    execute(plugin, params={"prompt": "狗", "seed": 99})
 
     today = datetime.now().strftime("%Y-%m-%d")
+    assert server.submissions[0]["2"]["inputs"]["seed"] == 42
+    assert server.submissions[1]["2"]["inputs"]["seed"] == 99
     assert server.submissions[0]["3"]["inputs"]["filename_prefix"] == (
         f"comfy/{today}/out"
     )

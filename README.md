@@ -11,7 +11,7 @@
   - **手动命令**：通过 `/comfy run` 在本地管线拦截用户后续消息（`SessionWaiter`，按会话来源与发送者隔离），逐轮引导填写参数并直接提交执行，全过程不经过大模型；所有配好契约的工作流（含 `model_visible: false`）均可通过命令调用。
 - **显式工具契约（`.tool.json`）**
   - 每个工作流对应同名契约文件，显式声明名称、说明、`model_visible`、输入参数映射（类型、约束、可见性 `visible`、必填性 `required`）与正式产物输出映射。
-  - 隐藏字符串参数（`visible: false` + `type: "string"`）支持 `value_template` 时间模板（如 `out/%date:yyyy-MM-dd%/img-%date:HHmmss%`），每次提交按容器本地时间展开。
+  - 非文件类参数支持在契约里声明 `default` 覆盖工作流原值（优先级：`传参 > default > workflow.json 原值`）；字符串型 `default` 支持 `%date:yyyy-MM-dd%` 等时间占位符，每次提交按容器本地时间展开。
   - 每次执行读取原始工作流副本，只覆盖本次显式提供的参数，未提供或未映射字段（如 `seed`）保持工作流原值。
 - **多模态输入与逐条产物交付**
   - 支持 `image` / `video` / `audio` / `file` 四类引用参数：命令模式可直接发送或回复附件、粘贴 `http(s)` 链接（禁止本地路径）；模型工具额外支持 `attachment[:N]`、`task:<任务ID>[:N]`、本地绝对路径与 `file://` URI。
@@ -97,7 +97,7 @@
 
 契约顶层包含 `version`（`1`）、`name`、`description`、`model_visible`、`inputs` 与 `outputs`：
 
-- `inputs.<参数名>`：声明 `type`（`string` / `integer` / `number` / `boolean` / `image` / `video` / `audio` / `file`）、`description`、`target: {node, field}`，以及可选的 `visible`、`required`、`enum`、长度/数值上下界，或仅用于隐藏字符串参数的 `value_template`（如 `"moss/%date:yyyy-MM-dd%/img-%date:HHmmss%"`）。
+- `inputs.<参数名>`：声明 `type`（`string` / `integer` / `number` / `boolean` / `image` / `video` / `audio` / `file`）、`description`、`target: {node, field}`，以及可选的 `visible`、`required`、`enum`、长度/数值上下界，以及可选的 `default` 默认值覆盖（字符串类型支持 `%date:...%` 时间占位符，如 `"moss/%date:yyyy-MM-dd%/img-%date:HHmmss%"`）。
 - `outputs.<产物名>`：声明 `type`（`image` / `video` / `audio` / `text` / `file`，决定插件如何下载和以何种消息段交付）与 `target: {node, field}`（指定去 ComfyUI `/history` 返回结果的哪个节点和字段下读取列表，例如部分视频节点输出在 `images` 字段中）。
 
 仓库 [`examples/`](examples) 目录提供了 4 份参考契约：

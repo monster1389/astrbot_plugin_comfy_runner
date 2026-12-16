@@ -66,7 +66,7 @@ CONTRACT = {
             "type": "string",
             "description": "输出前缀",
             "visible": False,
-            "value_template": "cmd/%date:yyyy%",
+            "default": "cmd/%date:yyyy%",
             "target": {"node": "5", "field": "filename_prefix"},
         },
     },

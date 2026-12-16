@@ -1,7 +1,7 @@
 /**
- * 工作流视图的交互逻辑：状态管理、防抖校验、节点浏览映射与 API 通信。
+ * 工作流与 LoRA 视图的交互逻辑：视图切换、状态管理、防抖校验与 API 通信。
  *
- * 所有后端请求经 AstrBot bridge 转发给 comfy_runner/web.py；
+ * 所有后端请求经 AstrBot bridge 转发给 comfy_runner/entries/web.py；
  * HTML 拼接由 render.js 负责，状态转换与本地校验由 state.js 负责。
  */
 
@@ -14,14 +14,22 @@ import {
   draftSnapshot,
   draftToContract,
   draftToSafeObject,
+  findOriginalFieldValue,
+  formatDefaultEditable,
+  isSameAsOriginal,
+  loraItemSnapshot,
   mergeValidationItems,
   newInputRow,
   newLoraRow,
   newOutputRow,
-  parseLorasModalItems,
-  serializeLorasModalItems,
+  parseLoraCatalogItems,
+  serializeLoraCatalogItems,
+  supportsDefaultValue,
 } from "./state.js";
 import {
+  renderLoraFilters,
+  renderLoraList,
+  renderLoraWorkspace,
   renderModal,
   renderStatusFilters,
   renderValidationStripHtml,
@@ -43,6 +51,7 @@ const EMPTY_WORKSPACE_HTML = document.getElementById("workspace")?.innerHTML ?? 
 const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
 
 const state = {
+  activeView: "workflows",
   items: [],
   selectedStem: null,
   detail: null,
@@ -50,7 +59,6 @@ const state = {
   baselineSnapshot: "",
   filterText: "",
   statusFilter: "all",
-  workflowDir: "",
   uiState: {
     activeTab: "form",
     confirmDelete: null,
@@ -69,23 +77,47 @@ const state = {
     isDirty: false,
     busy: false,
   },
+  loras: {
+    loaded: false,
+    loading: false,
+    saving: false,
+    remoteAvailable: true,
+    remoteError: "",
+    error: "",
+    query: "",
+    statusFilter: "all",
+    selectedName: null,
+    items: [],
+    baselineMap: new Map(),
+    baselineSnapshot: "",
+  },
   modal: null,
   pendingAction: null,
 };
 
 const elements = {
   toast: document.getElementById("global-toast"),
-  workflowDir: document.getElementById("workflow-dir"),
-  workflowDirWrap: document.getElementById("workflow-dir-wrap"),
-  summaryStats: document.getElementById("summary-stats"),
+  navWorkflows: document.getElementById("nav-workflows"),
+  navLoras: document.getElementById("nav-loras"),
+  navWorkflowsCount: document.getElementById("nav-workflows-count"),
+  navLorasDirty: document.getElementById("nav-loras-dirty"),
+  topbarActionsWorkflows: document.getElementById("topbar-actions-workflows"),
+  topbarActionsLoras: document.getElementById("topbar-actions-loras"),
+  viewWorkflows: document.getElementById("view-workflows"),
+  viewLoras: document.getElementById("view-loras"),
   statusFilters: document.getElementById("status-filters"),
   searchInput: document.getElementById("search-input"),
   workflowList: document.getElementById("workflow-list"),
   workspace: document.getElementById("workspace"),
   uploadInput: document.getElementById("upload-input"),
   importButton: document.getElementById("btn-import"),
-  lorasButton: document.getElementById("btn-loras"),
   checkRemoteButton: document.getElementById("btn-check-remote"),
+  loraRefreshButton: document.getElementById("btn-lora-refresh"),
+  loraSaveButton: document.getElementById("btn-lora-save"),
+  loraSearchInput: document.getElementById("lora-search-input"),
+  loraStatusFilters: document.getElementById("lora-status-filters"),
+  loraList: document.getElementById("lora-list"),
+  loraWorkspace: document.getElementById("lora-workspace"),
   modalRoot: document.getElementById("modal-root"),
   dropOverlay: document.getElementById("drop-overlay"),
 };
@@ -94,9 +126,6 @@ let toastTimer = null;
 let previewTimer = null;
 let dragCounter = 0;
 
-/**
- * 按 AstrBot URL 参数或系统偏好同步暗/亮色主题。
- */
 function syncTheme() {
   const params = new URLSearchParams(window.location.search);
   const urlTheme = params.get("theme");
@@ -110,12 +139,6 @@ function syncTheme() {
   }
 }
 
-/**
- * 显示顶部非阻断提示条，支持自动收起。
- *
- * @param {string} message 提示文字。
- * @param {"ok"|"warn"|"err"} kind 提示级别。
- */
 function showToast(message, kind = "ok") {
   clearTimeout(toastTimer);
   elements.toast.textContent = message;
@@ -135,6 +158,22 @@ function isDirty() {
   return draftSnapshot(state.draft) !== state.baselineSnapshot;
 }
 
+function lorasSnapshot(items) {
+  return JSON.stringify(
+    (items ?? []).map((item) => ({
+      name: item.name,
+      description: String(item.description ?? ""),
+      triggerText: String(item.triggerText ?? ""),
+      strengthText: String(item.strengthText ?? ""),
+    })),
+  );
+}
+
+function isLorasDirty() {
+  if (!state.loras.loaded) return false;
+  return lorasSnapshot(state.loras.items) !== state.loras.baselineSnapshot;
+}
+
 function syncDirtyState() {
   const dirty = isDirty();
   state.uiState.isDirty = dirty;
@@ -145,18 +184,45 @@ function syncDirtyState() {
   renderList();
 }
 
+function syncLorasDirtyState() {
+  const dirty = isLorasDirty();
+  elements.navLorasDirty.hidden = !dirty;
+  elements.loraSaveButton.disabled = !dirty || state.loras.loading || state.loras.saving;
+  elements.loraSaveButton.textContent = state.loras.saving ? "保存中..." : "保存更改";
+
+  const selected = state.loras.items.find((i) => i.name === state.loras.selectedName);
+  const baseline = selected ? state.loras.baselineMap.get(selected.name) : undefined;
+  const itemDirty = selected && baseline !== undefined && loraItemSnapshot(selected) !== baseline;
+  const itemBadge = document.getElementById("lora-item-dirty");
+  if (itemBadge) itemBadge.hidden = !itemDirty;
+  const resetBtn = document.getElementById("btn-lora-reset-item");
+  if (resetBtn) resetBtn.disabled = !itemDirty;
+
+  renderLorasSidebar();
+}
+
+function switchMainView(view) {
+  if (view !== "workflows" && view !== "loras") return;
+  state.activeView = view;
+  const isWorkflows = view === "workflows";
+  elements.navWorkflows.classList.toggle("is-active", isWorkflows);
+  elements.navWorkflows.setAttribute("aria-selected", String(isWorkflows));
+  elements.navLoras.classList.toggle("is-active", !isWorkflows);
+  elements.navLoras.setAttribute("aria-selected", String(!isWorkflows));
+  elements.topbarActionsWorkflows.hidden = !isWorkflows;
+  elements.topbarActionsLoras.hidden = isWorkflows;
+  elements.viewWorkflows.hidden = !isWorkflows;
+  elements.viewLoras.hidden = isWorkflows;
+
+  if (!isWorkflows && !state.loras.loaded && !state.loras.loading) {
+    loadLorasCatalog();
+  } else if (!isWorkflows) {
+    renderLorasView();
+  }
+}
+
 function renderTopbar() {
-  const dir = state.workflowDir || "未读取";
-  elements.workflowDir.textContent = dir;
-  elements.workflowDirWrap.title = `工作流目录: ${dir}`;
-
-  const total = state.items.length;
-  const modelVisible = state.items.filter((i) => i.has_workflow && i.has_contract && i.ok && i.model_visible).length;
-  const broken = state.items.filter((i) => !i.has_workflow || (i.has_contract && !i.ok)).length;
-  const parts = [`${total} 个工作流`, `${modelVisible} 个模型可见`];
-  if (broken > 0) parts.push(`${broken} 个异常`);
-  elements.summaryStats.textContent = parts.join(" · ");
-
+  elements.navWorkflowsCount.textContent = String(state.items.length);
   elements.statusFilters.innerHTML = renderStatusFilters(state.items, state.statusFilter);
 }
 
@@ -205,6 +271,20 @@ function refreshValidationStripInPlace() {
   }
 }
 
+function renderLorasSidebar() {
+  elements.loraStatusFilters.innerHTML = renderLoraFilters(
+    state.loras.items,
+    state.loras.statusFilter,
+  );
+  elements.loraList.innerHTML = renderLoraList(state.loras);
+}
+
+function renderLorasView() {
+  renderLorasSidebar();
+  elements.loraWorkspace.innerHTML = renderLoraWorkspace(state.loras);
+  syncLorasDirtyState();
+}
+
 function renderModalLayer() {
   if (!state.modal) {
     elements.modalRoot.hidden = true;
@@ -237,7 +317,6 @@ async function loadWorkflows(options = {}) {
   if (options.refresh) params.refresh = "true";
   const data = await bridge.apiGet(LIST_ROUTE, params);
   state.items = Array.isArray(data.items) ? data.items : [];
-  state.workflowDir = typeof data.workflow_dir === "string" ? data.workflow_dir : "";
   renderTopbar();
 
   const stillListed =
@@ -413,6 +492,71 @@ async function deleteSelection() {
   );
 }
 
+async function loadLorasCatalog() {
+  state.loras.loading = true;
+  state.loras.error = "";
+  renderLorasView();
+  try {
+    const data = await bridge.apiGet(LORAS_ROUTE);
+    const items = parseLoraCatalogItems(data.items);
+    state.loras.loaded = true;
+    state.loras.loading = false;
+    state.loras.remoteAvailable = Boolean(data.remote_available);
+    state.loras.remoteError = String(data.remote_error ?? "");
+    state.loras.items = items;
+    state.loras.baselineMap = new Map(items.map((item) => [item.name, loraItemSnapshot(item)]));
+    state.loras.baselineSnapshot = lorasSnapshot(items);
+    if (!items.some((item) => item.name === state.loras.selectedName)) {
+      state.loras.selectedName = items[0]?.name ?? null;
+    }
+    renderLorasView();
+  } catch (err) {
+    state.loras.loading = false;
+    state.loras.error = err instanceof Error ? err.message : "加载 LoRA 元数据失败";
+    renderLorasView();
+  }
+}
+
+async function saveLorasCatalog() {
+  if (!state.loras.loaded || state.loras.saving) return;
+  const serialized = serializeLoraCatalogItems(state.loras.items);
+  if (serialized.error) {
+    state.loras.error = serialized.error;
+    renderLorasView();
+    showToast(serialized.error, "err");
+    return;
+  }
+  state.loras.error = "";
+  state.loras.saving = true;
+  syncLorasDirtyState();
+  try {
+    await bridge.apiPost(LORAS_ROUTE, { items: serialized.items });
+    state.loras.saving = false;
+    state.loras.baselineMap = new Map(
+      state.loras.items.map((item) => [item.name, loraItemSnapshot(item)]),
+    );
+    state.loras.baselineSnapshot = lorasSnapshot(state.loras.items);
+    renderLorasView();
+    showToast("LoRA 元数据已保存", "ok");
+  } catch (err) {
+    state.loras.saving = false;
+    state.loras.error = err instanceof Error ? err.message : "保存 LoRA 元数据失败";
+    renderLorasView();
+    showError(err);
+  }
+}
+
+function resetSelectedLoraItem() {
+  const item = state.loras.items.find((entry) => entry.name === state.loras.selectedName);
+  const raw = item ? state.loras.baselineMap.get(item.name) : null;
+  if (!item || !raw) return;
+  const parsed = JSON.parse(raw);
+  item.description = parsed.description ?? "";
+  item.triggerText = parsed.triggerText ?? "";
+  item.strengthText = parsed.strengthText ?? "";
+  renderLorasView();
+}
+
 async function runTask(task, options = {}) {
   if (state.uiState.busy) return;
   state.uiState.busy = true;
@@ -462,6 +606,7 @@ function applyRemoteField(index) {
     row.maximum = limitText(remote.maximum);
   }
   renderWorkspace();
+  syncDirtyState();
   scheduleLivePreview();
   showToast("已同步远端节点约束", "ok");
 }
@@ -680,27 +825,85 @@ function updateBasics(field, target) {
   }
 }
 
+function syncDefaultIndicatorInPlace(rowEl, row) {
+  const wrap = rowEl.querySelector("[data-default-wrap]");
+  if (!wrap) return;
+  const orig = findOriginalFieldValue(state.detail?.nodes, row.node, row.field);
+  const statusEl = wrap.querySelector("[data-default-status]");
+  if (statusEl) {
+    statusEl.className = row.hasDefault ? "tag tag-override" : "muted-text";
+    statusEl.textContent = row.hasDefault
+      ? "已覆盖原值"
+      : orig.exists
+        ? "当前为工作流原值"
+        : "未设置默认值";
+  }
+  const resetBtn = wrap.querySelector('[data-action="reset-input-default"]');
+  if (resetBtn) resetBtn.hidden = !row.hasDefault;
+
+  const summaryVal = rowEl.querySelector(".param-orig");
+  if (summaryVal && supportsDefaultValue(row.type)) {
+    const text = row.type === "string" ? JSON.stringify(row.defaultText) : String(row.defaultText);
+    summaryVal.textContent = text;
+    summaryVal.classList.toggle("is-override", row.hasDefault);
+  }
+}
+
+function syncRowDefaultFromOriginal(row) {
+  if (!supportsDefaultValue(row.type)) {
+    row.hasDefault = false;
+    row.defaultText = "";
+    return;
+  }
+  const orig = findOriginalFieldValue(state.detail?.nodes, row.node, row.field);
+  row.hasDefault = false;
+  row.defaultText = orig.exists ? formatDefaultEditable(orig.value, row.type) : "";
+}
+
+function resetInputDefault(index) {
+  const row = state.draft?.inputs?.[index];
+  if (!row) return;
+  syncRowDefaultFromOriginal(row);
+  renderWorkspace();
+  syncDirtyState();
+  scheduleLivePreview();
+}
+
 function updateInputRow(index, field, target) {
   const row = state.draft?.inputs?.[index];
   if (!row || !field) return;
   if (field === "visible" || field === "required") {
     row[field] = target.checked;
     if (field === "visible" && !target.checked) row.required = false;
-    if (field === "visible" && target.checked) row.valueTemplate = "";
   } else if (field === "node") {
     row.node = target.value;
     row.field = firstTunableFieldName(target.value);
+    if (!row.hasDefault) syncRowDefaultFromOriginal(row);
+  } else if (field === "field") {
+    row.field = target.value;
+    if (!row.hasDefault) syncRowDefaultFromOriginal(row);
+  } else if (field === "type") {
+    row.type = target.value;
+    if (!supportsDefaultValue(row.type) || !row.hasDefault) {
+      syncRowDefaultFromOriginal(row);
+    }
+  } else if (field === "defaultText") {
+    row.defaultText = target.value;
+    const orig = findOriginalFieldValue(state.detail?.nodes, row.node, row.field);
+    row.hasDefault = !(orig.exists && isSameAsOriginal(row.defaultText, orig.value, row.type));
+    const rowEl = target.closest("[data-input-index]");
+    if (rowEl) syncDefaultIndicatorInPlace(rowEl, row);
+    syncDirtyState();
+    refreshValidationStripInPlace();
+    scheduleLivePreview();
+    return;
   } else {
     row[field] = target.value;
   }
+
   if (STRUCTURAL_INPUT_FIELDS.has(field)) {
     renderWorkspace();
   } else {
-    const keyEl = document.querySelector(`[data-input-index="${index}"] .param-key`);
-    if (keyEl && field === "key") {
-      keyEl.textContent = row.key || `未命名参数 #${index + 1}`;
-      keyEl.classList.toggle("is-empty", !row.key);
-    }
     refreshValidationStripInPlace();
   }
   syncDirtyState();
@@ -711,266 +914,312 @@ function updateOutputRow(index, field, target) {
   const row = state.draft?.outputs?.[index];
   if (!row || !field) return;
   row[field] = target.value;
+  if (field === "field") {
+    const rowEl = target.closest("[data-output-index]");
+    if (rowEl) {
+      for (const chip of rowEl.querySelectorAll(".preset-chip")) {
+        chip.classList.toggle("is-active", chip.dataset.value === row.field);
+      }
+    }
+  }
   syncDirtyState();
   refreshValidationStripInPlace();
   scheduleLivePreview();
 }
 
-function handleFormEvent(event) {
-  const target = event.target;
-  if (target.dataset?.browserSearch) {
-    state.uiState.browserSearch = target.value;
-    const caret = target.selectionStart;
+function updateLoraRow(index, field, target) {
+  const row = state.draft?.loras?.[index];
+  if (!row || !field) return;
+  row[field] = target.value;
+  syncDirtyState();
+  refreshValidationStripInPlace();
+  scheduleLivePreview();
+}
+
+function handleWorkspaceClick(event) {
+  const actionEl = event.target.closest("[data-action]");
+  if (!actionEl) return;
+  const action = actionEl.dataset.action;
+
+  if (action === "toggle-more-menu") {
+    event.stopPropagation();
+    state.uiState.moreMenuOpen = !state.uiState.moreMenuOpen;
     renderWorkspace();
-    requestAnimationFrame(() => {
-      const next = document.querySelector("[data-browser-search]");
-      if (next) {
-        next.focus();
-        if (typeof caret === "number") next.setSelectionRange(caret, caret);
-      }
-    });
     return;
   }
-  if (target.dataset?.browserLinks) {
-    if (event.type !== "change") return;
+
+  if (action === "check-remote") {
+    runTask(checkRemoteCurrent, { showErrors: true });
+    return;
+  }
+  if (action === "save-contract") {
+    runTask(saveContract, { showErrors: true });
+    return;
+  }
+  if (action === "revert-draft") {
+    revertDraft();
+    return;
+  }
+  if (action === "copy-contract") {
+    state.uiState.moreMenuOpen = false;
+    const safe = draftToSafeObject(state.draft);
+    copyText(JSON.stringify(safe.contract, null, 2), "已复制契约 JSON");
+    renderWorkspace();
+    return;
+  }
+  if (action === "export-contract") {
+    state.uiState.moreMenuOpen = false;
+    exportContractFile();
+    renderWorkspace();
+    return;
+  }
+  if (action === "delete-contract") {
+    state.uiState.moreMenuOpen = false;
+    state.uiState.confirmDelete = "contract";
+    renderWorkspace();
+    return;
+  }
+  if (action === "delete-workflow") {
+    state.uiState.moreMenuOpen = false;
+    state.uiState.confirmDelete = "all";
+    renderWorkspace();
+    return;
+  }
+  if (action === "confirm-delete") {
+    runTask(deleteSelection);
+    return;
+  }
+  if (action === "cancel-delete") {
+    state.uiState.confirmDelete = null;
+    renderWorkspace();
+    return;
+  }
+  if (action === "toggle-validation") {
+    state.uiState.validationExpanded = state.uiState.validationExpanded === false;
+    renderWorkspace();
+    return;
+  }
+  if (action === "focus-issue") {
+    focusIssueTarget(Number(actionEl.dataset.issueIndex));
+    return;
+  }
+  if (action === "switch-tab") {
+    switchTab(actionEl.dataset.tab);
+    return;
+  }
+  if (action === "toggle-node-browser") {
+    state.uiState.nodeBrowserOpen = !state.uiState.nodeBrowserOpen;
+    renderWorkspace();
+    return;
+  }
+  if (action === "close-node-browser") {
+    state.uiState.nodeBrowserOpen = false;
+    renderWorkspace();
+    return;
+  }
+  if (action === "browser-filter") {
+    state.uiState.browserFilter = actionEl.dataset.filter ?? "tunable";
+    renderWorkspace();
+    return;
+  }
+  if (action === "browser-add-input") {
+    addInputFromNodeBrowser(actionEl.dataset.nodeId, actionEl.dataset.fieldName);
+    return;
+  }
+  if (action === "browser-add-output") {
+    addOutputFromNodeBrowser(actionEl.dataset.nodeId);
+    return;
+  }
+  if (action === "jump-input") {
+    const idx = Number(actionEl.dataset.inputIndex);
+    state.uiState.activeTab = "form";
+    state.uiState.expandedInputs.add(idx);
+    renderWorkspace();
+    focusElement(`#input-${idx}-key`);
+    return;
+  }
+  if (action === "expand-all-inputs") {
+    state.uiState.expandedInputs = new Set(state.draft.inputs.map((_, idx) => idx));
+    renderWorkspace();
+    return;
+  }
+  if (action === "collapse-all-inputs") {
+    state.uiState.expandedInputs = new Set();
+    renderWorkspace();
+    return;
+  }
+  if (action === "add-input") {
+    const index = state.draft.inputs.length;
+    state.draft.inputs.push(newInputRow());
+    state.uiState.expandedInputs.add(index);
+    renderWorkspace();
+    syncDirtyState();
+    focusElement(`#input-${index}-key`);
+    return;
+  }
+  if (action === "toggle-input") {
+    if (event.target.closest("button")) return;
+    const rowEl = actionEl.closest("[data-input-index]");
+    if (rowEl) toggleInputExpanded(Number(rowEl.dataset.inputIndex));
+    return;
+  }
+  if (action === "move-input-up") {
+    const rowEl = actionEl.closest("[data-input-index]");
+    if (rowEl) moveInputRow(Number(rowEl.dataset.inputIndex), -1);
+    return;
+  }
+  if (action === "move-input-down") {
+    const rowEl = actionEl.closest("[data-input-index]");
+    if (rowEl) moveInputRow(Number(rowEl.dataset.inputIndex), 1);
+    return;
+  }
+  if (action === "remove-input") {
+    const rowEl = actionEl.closest("[data-input-index]");
+    if (rowEl) removeInputRow(Number(rowEl.dataset.inputIndex));
+    return;
+  }
+  if (action === "reset-input-default") {
+    const rowEl = actionEl.closest("[data-input-index]");
+    if (rowEl) resetInputDefault(Number(rowEl.dataset.inputIndex));
+    return;
+  }
+  if (action === "apply-remote-field") {
+    const rowEl = actionEl.closest("[data-input-index]");
+    if (rowEl) applyRemoteField(Number(rowEl.dataset.inputIndex));
+    return;
+  }
+  if (action === "add-lora") {
+    const supported = (state.detail?.nodes ?? []).filter((node) => node.lora_supported);
+    const usedNodes = new Set((state.draft.loras ?? []).map((row) => row.node));
+    const freeNode = supported.find((node) => !usedNodes.has(node.id));
+    const index = (state.draft.loras ?? []).length;
+    if (!Array.isArray(state.draft.loras)) state.draft.loras = [];
+    state.draft.loras.push(newLoraRow(freeNode?.id ?? ""));
+    renderWorkspace();
+    syncDirtyState();
+    focusElement(`#lora-${index}-key`);
+    return;
+  }
+  if (action === "remove-lora") {
+    const rowEl = actionEl.closest("[data-lora-index]");
+    if (!rowEl) return;
+    state.draft.loras.splice(Number(rowEl.dataset.loraIndex), 1);
+    renderWorkspace();
+    syncDirtyState();
+    scheduleLivePreview();
+    return;
+  }
+  if (action === "add-output") {
+    const index = state.draft.outputs.length;
+    state.draft.outputs.push(newOutputRow());
+    renderWorkspace();
+    syncDirtyState();
+    focusElement(`#output-${index}-key`);
+    return;
+  }
+  if (action === "remove-output") {
+    const rowEl = actionEl.closest("[data-output-index]");
+    if (!rowEl) return;
+    state.draft.outputs.splice(Number(rowEl.dataset.outputIndex), 1);
+    renderWorkspace();
+    syncDirtyState();
+    scheduleLivePreview();
+    return;
+  }
+  if (action === "set-output-field") {
+    const rowEl = actionEl.closest("[data-output-index]");
+    if (!rowEl) return;
+    const index = Number(rowEl.dataset.outputIndex);
+    const row = state.draft.outputs[index];
+    if (!row) return;
+    row.field = actionEl.dataset.value ?? "";
+    renderWorkspace();
+    syncDirtyState();
+    scheduleLivePreview();
+    return;
+  }
+  if (action === "copy-schema") {
+    const obj = state.uiState.inspectPreview ?? draftToSafeObject(state.draft).contract;
+    copyText(JSON.stringify(obj, null, 2), "已复制模型公开 Schema");
+    return;
+  }
+  if (action === "toggle-raw-schema") {
+    state.uiState.showRawSchema = !state.uiState.showRawSchema;
+    renderWorkspace();
+    return;
+  }
+  if (action === "format-json") {
+    formatJsonInEditor();
+    return;
+  }
+  if (action === "apply-json") {
+    applyJsonFromEditor();
+  }
+}
+
+function handleWorkspaceFieldEvent(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+
+  if (target.dataset.browserSearch) {
+    state.uiState.browserSearch = target.value;
+    renderWorkspace();
+    const next = elements.workspace.querySelector("[data-browser-search]");
+    if (next) {
+      next.focus();
+      next.setSelectionRange(next.value.length, next.value.length);
+    }
+    return;
+  }
+  if (target.dataset.browserLinks) {
     state.uiState.browserShowLinks = target.checked;
     renderWorkspace();
     return;
   }
 
-  if (
-    !(
-      target instanceof HTMLInputElement ||
-      target instanceof HTMLSelectElement ||
-      target instanceof HTMLTextAreaElement
-    )
-  ) {
+  const basicField = target.dataset.basicField;
+  if (basicField) {
+    updateBasics(basicField, target);
     return;
   }
-  const toggle =
-    target instanceof HTMLSelectElement ||
-    (target instanceof HTMLInputElement && target.type === "checkbox");
-  if (event.type === "input" ? toggle : !toggle) return;
 
-  const inputCard = target.closest("[data-input-index]");
-  if (inputCard) {
-    updateInputRow(Number(inputCard.dataset.inputIndex), target.dataset.inputField, target);
+  const inputField = target.dataset.inputField;
+  if (inputField) {
+    const rowEl = target.closest("[data-input-index]");
+    if (rowEl) updateInputRow(Number(rowEl.dataset.inputIndex), inputField, target);
     return;
   }
-  const outputCard = target.closest("[data-output-index]");
-  if (outputCard) {
-    updateOutputRow(Number(outputCard.dataset.outputIndex), target.dataset.outputField, target);
+
+  const outputField = target.dataset.outputField;
+  if (outputField) {
+    const rowEl = target.closest("[data-output-index]");
+    if (rowEl) updateOutputRow(Number(rowEl.dataset.outputIndex), outputField, target);
     return;
   }
-  const loraCard = target.closest("[data-lora-index]");
-  if (loraCard) {
-    updateLoraRow(Number(loraCard.dataset.loraIndex), target.dataset.loraField, target);
-    return;
-  }
-  if (target.dataset.basicField) {
-    updateBasics(target.dataset.basicField, target);
+
+  const loraField = target.dataset.loraField;
+  if (loraField) {
+    const rowEl = target.closest("[data-lora-index]");
+    if (rowEl) updateLoraRow(Number(rowEl.dataset.loraIndex), loraField, target);
   }
 }
 
-function handleActionClick(event) {
-  if (!(event.target instanceof Element)) return;
+function handleLoraWorkspaceInput(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
+  const field = target.dataset.loraDetailField;
+  if (!field) return;
+  const item = state.loras.items.find((entry) => entry.name === state.loras.selectedName);
+  if (!item) return;
+  item[field] = target.value;
+  syncLorasDirtyState();
+}
 
-  if (event.target.closest("[data-empty-import]")) {
-    openImportModal("file");
-    return;
-  }
-
-  const button = event.target.closest("[data-action]");
-  if (!button) return;
-
-  const action = button.dataset.action;
-  const inputIndex = button.closest("[data-input-index]")?.dataset.inputIndex;
-  const outputIndex = button.closest("[data-output-index]")?.dataset.outputIndex;
-
-  if (action === "toggle-input" && event.target.closest(".param-row-actions")) {
-    return;
-  }
-
-  switch (action) {
-    case "toggle-more-menu":
-      state.uiState.moreMenuOpen = !state.uiState.moreMenuOpen;
-      renderWorkspace();
-      return;
-    case "check-remote":
-      state.uiState.moreMenuOpen = false;
-      runTask(checkRemoteCurrent, { showErrors: true });
-      return;
-    case "revert-draft":
-      revertDraft();
-      return;
-    case "save-contract":
-      runTask(saveContract, { showErrors: true });
-      return;
-    case "copy-contract":
-      state.uiState.moreMenuOpen = false;
-      renderWorkspace();
-      copyText(
-        JSON.stringify(draftToSafeObject(state.draft).contract, null, 2),
-        "已复制工具契约 JSON",
-      );
-      return;
-    case "copy-schema": {
-      const schemaObj = state.uiState.inspectPreview ?? {};
-      copyText(JSON.stringify(schemaObj, null, 2), "已复制模型 Schema");
-      return;
-    }
-    case "export-contract":
-      state.uiState.moreMenuOpen = false;
-      renderWorkspace();
-      exportContractFile();
-      return;
-    case "delete-contract":
-      state.uiState.moreMenuOpen = false;
-      state.uiState.confirmDelete = "contract";
-      renderWorkspace();
-      return;
-    case "delete-workflow":
-      state.uiState.moreMenuOpen = false;
-      state.uiState.confirmDelete = "all";
-      renderWorkspace();
-      return;
-    case "confirm-delete":
-      runTask(() => deleteSelection());
-      return;
-    case "cancel-delete":
-      state.uiState.confirmDelete = null;
-      renderWorkspace();
-      return;
-    case "toggle-validation":
-      state.uiState.validationExpanded = state.uiState.validationExpanded === false;
-      renderWorkspace();
-      return;
-    case "focus-issue":
-      focusIssueTarget(Number(button.dataset.issueIndex));
-      return;
-    case "switch-tab":
-      switchTab(button.dataset.tab);
-      return;
-    case "toggle-node-browser":
-      state.uiState.nodeBrowserOpen = !state.uiState.nodeBrowserOpen;
-      renderWorkspace();
-      return;
-    case "open-node-browser-input":
-      state.uiState.nodeBrowserOpen = true;
-      state.uiState.browserFilter = "tunable";
-      renderWorkspace();
-      return;
-    case "open-node-browser-output":
-      state.uiState.nodeBrowserOpen = true;
-      state.uiState.browserFilter = "output";
-      renderWorkspace();
-      return;
-    case "close-node-browser":
-      state.uiState.nodeBrowserOpen = false;
-      renderWorkspace();
-      return;
-    case "browser-filter":
-      state.uiState.browserFilter = button.dataset.filter;
-      renderWorkspace();
-      return;
-    case "browser-add-input":
-      addInputFromNodeBrowser(button.dataset.nodeId, button.dataset.fieldName);
-      return;
-    case "browser-add-output":
-      addOutputFromNodeBrowser(button.dataset.nodeId);
-      return;
-    case "jump-input": {
-      const idx = Number(button.dataset.inputIndex);
-      state.uiState.activeTab = "form";
-      state.uiState.expandedInputs.add(idx);
-      renderWorkspace();
-      focusElement(`#input-${idx}-key`);
-      return;
-    }
-    case "add-input": {
-      const idx = state.draft.inputs.length;
-      state.draft.inputs.push(newInputRow());
-      state.uiState.expandedInputs.add(idx);
-      renderWorkspace();
-      syncDirtyState();
-      focusElement(`#input-${idx}-key`);
-      return;
-    }
-    case "toggle-input":
-      toggleInputExpanded(Number(inputIndex));
-      return;
-    case "expand-all-inputs":
-      state.uiState.expandedInputs = new Set(state.draft.inputs.map((_, i) => i));
-      renderWorkspace();
-      return;
-    case "collapse-all-inputs":
-      state.uiState.expandedInputs = new Set();
-      renderWorkspace();
-      return;
-    case "move-input-up":
-      moveInputRow(Number(inputIndex), -1);
-      return;
-    case "move-input-down":
-      moveInputRow(Number(inputIndex), 1);
-      return;
-    case "remove-input":
-      removeInputRow(Number(inputIndex));
-      return;
-    case "apply-remote-field":
-      applyRemoteField(Number(inputIndex));
-      return;
-    case "add-lora": {
-      if (!Array.isArray(state.draft.loras)) state.draft.loras = [];
-      const idx = state.draft.loras.length;
-      const firstNode = (state.detail?.nodes ?? []).find((n) => n.lora_supported);
-      state.draft.loras.push(newLoraRow(firstNode?.id ?? ""));
-      renderWorkspace();
-      syncDirtyState();
-      focusElement(`#lora-${idx}-key`);
-      return;
-    }
-    case "remove-lora": {
-      const loraCard = button.closest("[data-lora-index]");
-      if (!loraCard) return;
-      state.draft.loras.splice(Number(loraCard.dataset.loraIndex), 1);
-      renderWorkspace();
-      syncDirtyState();
-      scheduleLivePreview();
-      return;
-    }
-    case "add-output": {
-      const idx = state.draft.outputs.length;
-      state.draft.outputs.push(newOutputRow());
-      renderWorkspace();
-      syncDirtyState();
-      focusElement(`#output-${idx}-key`);
-      return;
-    }
-    case "remove-output":
-      state.draft.outputs.splice(Number(outputIndex), 1);
-      renderWorkspace();
-      syncDirtyState();
-      scheduleLivePreview();
-      return;
-    case "set-output-field": {
-      const row = state.draft.outputs[Number(outputIndex)];
-      if (!row) return;
-      row.field = button.dataset.value ?? "";
-      renderWorkspace();
-      syncDirtyState();
-      scheduleLivePreview();
-      return;
-    }
-    case "toggle-raw-schema":
-      state.uiState.showRawSchema = !state.uiState.showRawSchema;
-      renderWorkspace();
-      return;
-    case "format-json":
-      formatJsonInEditor();
-      return;
-    case "apply-json":
-      applyJsonFromEditor();
-      return;
+function handleLoraWorkspaceClick(event) {
+  const actionEl = event.target.closest("[data-lora-action]");
+  if (!actionEl) return;
+  if (actionEl.dataset.loraAction === "reset-item") {
+    resetSelectedLoraItem();
   }
 }
 
@@ -979,88 +1228,107 @@ function openImportModal(mode = "file") {
   renderModalLayer();
 }
 
-async function handleModalClick(event) {
-  if (!(event.target instanceof Element)) return;
+async function submitPastedWorkflow() {
+  const stemInput = document.getElementById("paste-stem");
+  const jsonInput = document.getElementById("paste-json");
+  const stem = String(stemInput?.value ?? "").trim();
+  const jsonText = String(jsonInput?.value ?? "").trim();
+  if (!stem) {
+    state.modal.error = "请填写工作流名称";
+    renderModalLayer();
+    return;
+  }
+  if (!jsonText) {
+    state.modal.error = "请粘贴工作流 JSON 内容";
+    renderModalLayer();
+    return;
+  }
+  try {
+    JSON.parse(jsonText);
+  } catch (err) {
+    state.modal.stem = stem;
+    state.modal.jsonText = jsonText;
+    state.modal.error = `JSON 格式不合法：${err.message}`;
+    renderModalLayer();
+    return;
+  }
+  const filename = stem.endsWith(".json") ? stem : `${stem}.json`;
+  const file = new File([jsonText], filename, { type: "application/json" });
+  state.modal = null;
+  renderModalLayer();
+  await runTask(() => uploadWorkflow(file));
+}
+
+function handleModalClick(event) {
   if (event.target === elements.modalRoot) {
     state.modal = null;
     state.pendingAction = null;
     renderModalLayer();
     return;
   }
-  const btn = event.target.closest("[data-modal-action]");
-  if (!btn) return;
-  const action = btn.dataset.modalAction;
+  const actionEl = event.target.closest("[data-modal-action]");
+  if (!actionEl) return;
+  const action = actionEl.dataset.modalAction;
 
-  switch (action) {
-    case "close":
-      state.modal = null;
-      state.pendingAction = null;
-      renderModalLayer();
-      return;
-    case "import-mode":
-      state.modal.mode = btn.dataset.mode;
-      state.modal.error = "";
-      renderModalLayer();
-      return;
-    case "pick-file":
-      elements.uploadInput.click();
-      return;
-    case "submit-paste": {
-      const stem = document.getElementById("paste-stem")?.value.trim() ?? "";
-      const jsonText = document.getElementById("paste-json")?.value ?? "";
-      state.modal.stem = stem;
-      state.modal.jsonText = jsonText;
-      if (!stem) {
-        state.modal.error = "请填写工作流名称";
-        renderModalLayer();
-        return;
-      }
-      if (!jsonText.trim()) {
-        state.modal.error = "请粘贴工作流 JSON 内容";
-        renderModalLayer();
-        return;
-      }
-      try {
-        JSON.parse(jsonText);
-      } catch (err) {
-        state.modal.error = `JSON 格式有误: ${err.message}`;
-        renderModalLayer();
-        return;
-      }
-      const file = new File([jsonText], `${stem}.json`, { type: "application/json" });
-      state.modal = null;
-      renderModalLayer();
-      await runTask(() => uploadWorkflow(file));
-      return;
-    }
-    case "discard-and-continue": {
-      const next = state.pendingAction;
-      state.modal = null;
-      state.pendingAction = null;
-      renderModalLayer();
+  if (action === "close") {
+    state.modal = null;
+    state.pendingAction = null;
+    renderModalLayer();
+    return;
+  }
+  if (action === "import-mode") {
+    state.modal.mode = actionEl.dataset.mode ?? "file";
+    state.modal.error = "";
+    renderModalLayer();
+    return;
+  }
+  if (action === "pick-file") {
+    elements.uploadInput.click();
+    return;
+  }
+  if (action === "submit-paste") {
+    submitPastedWorkflow();
+    return;
+  }
+  if (action === "discard-and-continue") {
+    const next = state.pendingAction;
+    state.modal = null;
+    state.pendingAction = null;
+    renderModalLayer();
+    if (next) next();
+    return;
+  }
+  if (action === "save-and-continue") {
+    const next = state.pendingAction;
+    state.modal = null;
+    state.pendingAction = null;
+    renderModalLayer();
+    runTask(async () => {
+      await saveContract();
       if (next) next();
-      return;
-    }
-    case "save-loras": {
-      await saveLorasMetadata();
-      return;
-    }
-    case "save-and-continue": {
-      const next = state.pendingAction;
-      await runTask(async () => {
-        await saveContract();
-        state.modal = null;
-        state.pendingAction = null;
-        renderModalLayer();
-        if (next) next();
-      }, { showErrors: true });
-      return;
-    }
+    }, { showErrors: true });
   }
 }
 
 function bindEvents() {
-  elements.importButton.addEventListener("click", () => openImportModal("file"));
+  elements.navWorkflows.addEventListener("click", () => switchMainView("workflows"));
+  elements.navLoras.addEventListener("click", () => switchMainView("loras"));
+
+  elements.importButton.addEventListener("click", () => {
+    guardUnsaved(() => openImportModal("file"));
+  });
+
+  elements.checkRemoteButton.addEventListener("click", () => {
+    runTask(checkAllRemote);
+  });
+
+  elements.loraRefreshButton.addEventListener("click", () => {
+    loadLorasCatalog();
+  });
+
+  elements.loraSaveButton.addEventListener("click", () => {
+    saveLorasCatalog();
+  });
 
   elements.uploadInput.addEventListener("change", () => {
     const file = elements.uploadInput.files?.[0];
@@ -1068,15 +1336,7 @@ function bindEvents() {
     if (!file) return;
     state.modal = null;
     renderModalLayer();
-    guardUnsaved(() => runTask(() => uploadWorkflow(file)));
-  });
-
-  elements.lorasButton.addEventListener("click", () => {
-    openLorasModal();
-  });
-
-  elements.checkRemoteButton.addEventListener("click", () => {
-    runTask(checkAllRemote);
+    runTask(() => uploadWorkflow(file));
   });
 
   elements.searchInput.addEventListener("input", () => {
@@ -1085,27 +1345,55 @@ function bindEvents() {
   });
 
   elements.statusFilters.addEventListener("click", (event) => {
-    if (!(event.target instanceof Element)) return;
     const chip = event.target.closest("[data-status-filter]");
     if (!chip) return;
-    state.statusFilter = chip.dataset.statusFilter;
+    state.statusFilter = chip.dataset.statusFilter ?? "all";
     renderTopbar();
     renderList();
   });
 
   elements.workflowList.addEventListener("click", (event) => {
-    if (!(event.target instanceof Element)) return;
-    const item = event.target.closest(".workflow-item");
-    const stem = item?.dataset.stem;
+    const button = event.target.closest("[data-stem]");
+    if (!button) return;
+    const stem = button.dataset.stem;
     if (!stem || stem === state.selectedStem) return;
     guardUnsaved(() => runTask(() => selectWorkflow(stem)));
   });
 
-  elements.workspace.addEventListener("click", handleActionClick);
-  elements.workspace.addEventListener("input", handleFormEvent);
-  elements.workspace.addEventListener("change", handleFormEvent);
+  elements.loraSearchInput.addEventListener("input", () => {
+    state.loras.query = elements.loraSearchInput.value;
+    renderLorasSidebar();
+  });
+
+  elements.loraStatusFilters.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-lora-filter]");
+    if (!chip) return;
+    state.loras.statusFilter = chip.dataset.loraFilter ?? "all";
+    renderLorasSidebar();
+  });
+
+  elements.loraList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-lora-name]");
+    if (!button) return;
+    const name = button.dataset.loraName;
+    if (!name || name === state.loras.selectedName) return;
+    state.loras.selectedName = name;
+    renderLorasView();
+  });
+
+  elements.loraWorkspace.addEventListener("input", handleLoraWorkspaceInput);
+  elements.loraWorkspace.addEventListener("click", handleLoraWorkspaceClick);
+
+  elements.workspace.addEventListener("click", (event) => {
+    if (event.target.closest("[data-empty-import]")) {
+      openImportModal("file");
+      return;
+    }
+    handleWorkspaceClick(event);
+  });
+  elements.workspace.addEventListener("input", handleWorkspaceFieldEvent);
+  elements.workspace.addEventListener("change", handleWorkspaceFieldEvent);
   elements.modalRoot.addEventListener("click", handleModalClick);
-  elements.modalRoot.addEventListener("input", handleModalInput);
 
   document.addEventListener("click", (event) => {
     if (!state.uiState.moreMenuOpen) return;
@@ -1116,9 +1404,12 @@ function bindEvents() {
 
   document.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-      if (state.selectedStem && state.draft) {
+      if (state.activeView === "workflows" && state.selectedStem && state.draft) {
         event.preventDefault();
         runTask(saveContract, { showErrors: true });
+      } else if (state.activeView === "loras" && isLorasDirty()) {
+        event.preventDefault();
+        saveLorasCatalog();
       }
       return;
     }
@@ -1135,6 +1426,7 @@ function bindEvents() {
   });
 
   window.addEventListener("dragenter", (event) => {
+    if (state.activeView !== "workflows") return;
     if (!event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
     dragCounter += 1;
@@ -1142,6 +1434,7 @@ function bindEvents() {
   });
 
   window.addEventListener("dragover", (event) => {
+    if (state.activeView !== "workflows") return;
     if (!event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
   });
@@ -1152,6 +1445,7 @@ function bindEvents() {
   });
 
   window.addEventListener("drop", (event) => {
+    if (state.activeView !== "workflows") return;
     event.preventDefault();
     dragCounter = 0;
     elements.dropOverlay.hidden = true;
@@ -1167,95 +1461,11 @@ function bindEvents() {
   });
 
   window.addEventListener("beforeunload", (event) => {
-    if (isDirty()) {
+    if (isDirty() || isLorasDirty()) {
       event.preventDefault();
       event.returnValue = "";
     }
   });
-}
-
-function updateLoraRow(index, field, target) {
-  const row = state.draft?.loras?.[index];
-  if (!row || !field) return;
-  row[field] = target.value;
-  syncDirtyState();
-  refreshValidationStripInPlace();
-  scheduleLivePreview();
-}
-
-async function openLorasModal() {
-  state.modal = {
-    kind: "loras",
-    loading: true,
-    saving: false,
-    query: "",
-    remoteAvailable: true,
-    remoteError: "",
-    error: "",
-    items: [],
-  };
-  renderModalLayer();
-  try {
-    const data = await bridge.apiGet(LORAS_ROUTE);
-    if (state.modal?.kind !== "loras") return;
-    state.modal.loading = false;
-    state.modal.remoteAvailable = Boolean(data.remote_available);
-    state.modal.remoteError = String(data.remote_error ?? "");
-    state.modal.items = parseLorasModalItems(data.items);
-    renderModalLayer();
-  } catch (err) {
-    if (state.modal?.kind !== "loras") return;
-    state.modal.loading = false;
-    state.modal.error = err.message || "加载 LoRA 元数据失败";
-    renderModalLayer();
-  }
-}
-
-function handleModalInput(event) {
-  if (state.modal?.kind !== "loras") return;
-  const target = event.target;
-  if (!(target instanceof HTMLInputElement)) return;
-  if (target.id === "lora-meta-search") {
-    state.modal.query = target.value;
-    renderModalLayer();
-    const input = document.getElementById("lora-meta-search");
-    if (input instanceof HTMLInputElement) {
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-    }
-    return;
-  }
-  const rowEl = target.closest("[data-lora-meta-index]");
-  if (!rowEl) return;
-  const item = state.modal.items?.[Number(rowEl.dataset.loraMetaIndex)];
-  const field = target.dataset.loraMetaField;
-  if (item && field) {
-    item[field] = target.value;
-  }
-}
-
-async function saveLorasMetadata() {
-  if (state.modal?.kind !== "loras") return;
-  const serialized = serializeLorasModalItems(state.modal.items);
-  if (serialized.error) {
-    state.modal.error = serialized.error;
-    renderModalLayer();
-    return;
-  }
-  state.modal.error = "";
-  state.modal.saving = true;
-  renderModalLayer();
-  try {
-    await bridge.apiPost(LORAS_ROUTE, { items: serialized.items });
-    state.modal = null;
-    renderModalLayer();
-    showToast("LoRA 元数据已保存");
-  } catch (err) {
-    if (state.modal?.kind !== "loras") return;
-    state.modal.saving = false;
-    state.modal.error = err.message || "保存 LoRA 元数据失败";
-    renderModalLayer();
-  }
 }
 
 async function start() {

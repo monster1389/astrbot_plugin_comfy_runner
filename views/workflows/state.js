@@ -1,8 +1,8 @@
 /**
- * 工作流视图的状态与纯数据转换。
+ * 工作流与 LoRA 视图的状态与纯数据转换。
  *
- * 负责工具契约与表单草稿之间的无损转换、节点字段智能推断、
- * 实时本地校验提示以及模型公开视图的本地预览构建。
+ * 负责工具契约与表单草稿之间的无损转换、所见即所得默认值比对、
+ * 节点字段智能推断、实时本地校验提示以及模型公开视图的本地预览构建。
  */
 
 const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
@@ -14,6 +14,8 @@ const ENUM_TYPES = new Set(["string", "integer", "number"]);
 const TEXT_TYPES = new Set(["string"]);
 const NUMBER_TYPES = new Set(["integer", "number"]);
 const REFERENCE_TYPES = new Set(["image", "video", "audio", "file"]);
+const DATE_PLACEHOLDER_RE = /%date(?::([^%]*))?%/g;
+const DATE_TOKEN_RE = /(?:yyyy|yy|MM|M|dd|d|HH|H|hh|h|mm|m|ss|s)/;
 
 export const OUTPUT_NODE_DEFAULTS = {
   SaveImage: { type: "image", field: "images", key: "image" },
@@ -105,6 +107,106 @@ export function suggestUniqueKey(rawName, usedNames, fallback = "param") {
 }
 
 /**
+ * 查找节点字段在工作流里的原始常量值。
+ *
+ * @param {Array<object>} nodes 工作流节点列表。
+ * @param {string} nodeId 节点 ID。
+ * @param {string} fieldName 字段名。
+ * @returns {{ exists: boolean, value: unknown }} 原始值查找结果。
+ */
+export function findOriginalFieldValue(nodes, nodeId, fieldName) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  const node = list.find((item) => String(item.id) === String(nodeId));
+  if (!node) return { exists: false, value: undefined };
+  const field = (node.fields ?? []).find((item) => item.name === fieldName);
+  if (!field || field.is_link) return { exists: false, value: undefined };
+  return { exists: true, value: field.value };
+}
+
+/**
+ * 把默认值转成表单可编辑的字符串。
+ *
+ * @param {unknown} value 默认值或原值。
+ * @param {string} type 参数类型。
+ * @returns {string} 表单文本。
+ */
+export function formatDefaultEditable(value, type) {
+  if (value === undefined || value === null) return "";
+  if (type === "boolean") return value ? "true" : "false";
+  return String(value);
+}
+
+/**
+ * 按参数类型把编辑框文本解析成契约默认值。
+ *
+ * @param {string} text 表单文本。
+ * @param {string} type 参数类型。
+ * @returns {unknown} 解析后的默认值。
+ */
+export function castDefaultValue(text, type) {
+  if (type === "string") return String(text ?? "");
+  if (type === "boolean") return String(text) === "true";
+  if (NUMBER_TYPES.has(type)) {
+    const trimmed = String(text ?? "").trim();
+    if (!trimmed) return "";
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : trimmed;
+  }
+  return text;
+}
+
+/**
+ * 判断编辑框当前值是否与工作流原值等价。
+ *
+ * @param {string} text 表单文本。
+ * @param {unknown} origValue 工作流原值。
+ * @param {string} type 参数类型。
+ * @returns {boolean} 等价时为 true。
+ */
+export function isSameAsOriginal(text, origValue, type) {
+  if (type === "string") {
+    return String(text ?? "") === String(origValue ?? "");
+  }
+  if (type === "boolean") {
+    return (String(text) === "true") === Boolean(origValue);
+  }
+  if (NUMBER_TYPES.has(type)) {
+    const trimmed = String(text ?? "").trim();
+    if (!trimmed) return false;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed === Number(origValue);
+  }
+  return false;
+}
+
+/**
+ * 判断该参数行是否配置了任意高级约束。
+ *
+ * @param {object} row 参数草稿行。
+ * @returns {boolean} 是否存在约束。
+ */
+export function hasInputConstraints(row) {
+  if (!row) return false;
+  return Boolean(
+    String(row.enumText ?? "").trim() ||
+      String(row.minLength ?? "").trim() ||
+      String(row.maxLength ?? "").trim() ||
+      String(row.minimum ?? "").trim() ||
+      String(row.maximum ?? "").trim(),
+  );
+}
+
+/**
+ * 判断参数类型是否支持在契约里覆盖默认值。
+ *
+ * @param {string} type 参数类型。
+ * @returns {boolean} 非文件引用类返回 true。
+ */
+export function supportsDefaultValue(type) {
+  return !REFERENCE_TYPES.has(type);
+}
+
+/**
  * 为没有配套契约的工作流生成初始契约。
  *
  * @param {string} stem 工作流文件名去掉 `.json` 的部分。
@@ -128,7 +230,7 @@ export function createDraftContract(stem, nodes) {
  * @param {object|null} rawContract 后端返回的契约；缺失时按无契约处理。
  * @param {string} stem 工作流文件名去掉 `.json` 的部分。
  * @param {Array<object>} nodes 后端给出的节点列表。
- * @returns {object} 含 `inputs` 与 `outputs` 数组的草稿。
+ * @returns {object} 含 `inputs`、`outputs`、`loras` 数组的草稿。
  */
 export function contractToDraft(rawContract, stem, nodes) {
   const source =
@@ -139,7 +241,7 @@ export function contractToDraft(rawContract, stem, nodes) {
     name: source.name ?? suggestToolName(stem),
     description: source.description ?? "",
     model_visible: Boolean(source.model_visible),
-    inputs: inputRows(source.inputs),
+    inputs: inputRows(source.inputs, nodes),
     outputs: outputRows(source.outputs),
     loras: loraRows(source.loras),
   };
@@ -266,11 +368,27 @@ export function draftToSafeObject(draft) {
 }
 
 /**
+ * 校验字符串里的 `%date:...%` 占位符语法。
+ *
+ * @param {string} template 待校验字符串。
+ * @returns {string|null} 错误信息或 null。
+ */
+export function dateTemplateError(template) {
+  for (const match of String(template ?? "").matchAll(DATE_PLACEHOLDER_RE)) {
+    const fmt = match[1];
+    if (fmt === undefined) continue;
+    if (fmt === "") return "存在空日期格式 %date:%";
+    if (!DATE_TOKEN_RE.test(fmt)) return `日期格式 "${fmt}" 不包含有效日期标记`;
+  }
+  return null;
+}
+
+/**
  * 在本地做即时基础校验，返回可直接定位到表单行的问题列表。
  *
  * @param {object} draft 表单草稿。
  * @param {Array<object>} nodes 工作流节点列表。
- * @returns {Array<{ message: string, target?: { kind: "basic"|"input"|"output", index?: number, field?: string } }>} 问题列表。
+ * @returns {Array<{ message: string, target?: { kind: string, index?: number, field?: string } }>} 问题列表。
  */
 export function collectLocalDraftIssues(draft, nodes) {
   const issues = [];
@@ -319,6 +437,27 @@ export function collectLocalDraftIssues(draft, nodes) {
         message: `${label} 未填写参数描述`,
         target: { kind: "input", index, field: "description" },
       });
+    }
+
+    if (row.hasDefault && supportsDefaultValue(row.type)) {
+      if (row.type === "string") {
+        const problem = dateTemplateError(row.defaultText);
+        if (problem) {
+          issues.push({
+            message: `${label} 的默认值日期占位符不合法：${problem}`,
+            target: { kind: "input", index, field: "defaultText" },
+          });
+        }
+      } else if (NUMBER_TYPES.has(row.type)) {
+        const trimmed = String(row.defaultText ?? "").trim();
+        const num = Number(trimmed);
+        if (!trimmed || !Number.isFinite(num) || (row.type === "integer" && !Number.isInteger(num))) {
+          issues.push({
+            message: `${label} 的默认值必须是合法的 ${row.type === "integer" ? "整数" : "数字"}`,
+            target: { kind: "input", index, field: "defaultText" },
+          });
+        }
+      }
     }
 
     const nodeId = String(row.node ?? "").trim();
@@ -459,12 +598,13 @@ export function collectLocalDraftIssues(draft, nodes) {
 }
 
 /**
- * 基于当前草稿生成本地模型公开视图预览（无需等待后端校验通过）。
+ * 基于当前草稿生成本地模型公开视图预览。
  *
  * @param {object} draft 表单草稿。
+ * @param {Array<object>} nodes 工作流节点列表。
  * @returns {object} 包含名称、描述、参数 Schema 及隐藏参数清单的对象。
  */
-export function buildInspectPreview(draft) {
+export function buildInspectPreview(draft, nodes = []) {
   const properties = {};
   const required = [];
   const visibleRows = [];
@@ -489,6 +629,14 @@ export function buildInspectPreview(draft) {
     if (spec.maxLength !== undefined) prop.maxLength = spec.maxLength;
     if (spec.minimum !== undefined) prop.minimum = spec.minimum;
     if (spec.maximum !== undefined) prop.maximum = spec.maximum;
+    if (!spec.required && !REFERENCE_TYPES.has(spec.type)) {
+      if (Object.hasOwn(spec, "default")) {
+        prop.default = spec.default;
+      } else {
+        const orig = findOriginalFieldValue(nodes, row.node, row.field);
+        if (orig.exists) prop.default = orig.value;
+      }
+    }
     properties[key] = prop;
     if (spec.required) required.push(key);
     visibleRows.push({
@@ -496,6 +644,7 @@ export function buildInspectPreview(draft) {
       type: spec.type,
       required: Boolean(spec.required),
       description: spec.description,
+      defaultValue: Object.hasOwn(prop, "default") ? JSON.stringify(prop.default) : "",
       constraints: summarizeConstraints(spec),
     });
   }
@@ -537,7 +686,7 @@ export function buildInspectPreview(draft) {
  * @param {object} node 工作流节点。
  * @param {object} field 节点字段对象。
  * @param {Array<object>} existingInputs 当前已有参数行。
- * @returns {object} 预填好的参数草稿行（description 故意留空）。
+ * @returns {object} 预填好的参数草稿行。
  */
 export function buildInputRowFromField(node, field, existingInputs) {
   const used = (existingInputs ?? []).map((r) => String(r.key ?? "").trim()).filter(Boolean);
@@ -556,7 +705,11 @@ export function buildInputRowFromField(node, field, existingInputs) {
     maxLength: "",
     minimum: "",
     maximum: "",
-    valueTemplate: "",
+    hasDefault: false,
+    defaultText:
+      supportsDefaultValue(inferredType) && !field.is_link
+        ? formatDefaultEditable(field.value, inferredType)
+        : "",
   };
   if (remote) {
     if (Array.isArray(remote.enum) && remote.enum.length > 0) {
@@ -594,8 +747,8 @@ export function buildOutputRowFromNode(node, existingOutputs) {
 /**
  * 把节点字段的取值格式化成一行可读文字。
  *
- * @param {object|null} fieldObj 节点字段，形如 `{ is_link, value, link }`。
- * @returns {string} 连线写成 `连线 [30:8, 0]`，常量写成 `原值: "9:16"`。
+ * @param {object|null} fieldObj 节点字段。
+ * @returns {string} 格式化后的原值说明。
  */
 export function formatOriginalValue(fieldObj) {
   if (!fieldObj || typeof fieldObj !== "object") return "";
@@ -645,7 +798,7 @@ export function inferInputType(node, field, remote) {
 }
 
 /**
- * 汇总单个参数的约束描述，用于摘要行和预览表格展示。
+ * 汇总单个参数的约束描述，用于折叠区标题和预览表格展示。
  *
  * @param {object} spec 契约参数条目。
  * @returns {string} 简洁约束摘要。
@@ -661,10 +814,17 @@ export function summarizeConstraints(spec) {
   if (spec.minimum !== undefined || spec.maximum !== undefined) {
     parts.push(`范围 ${spec.minimum ?? "-∞"}..${spec.maximum ?? "∞"}`);
   }
-  if (spec.value_template) {
-    parts.push(`模板 ${spec.value_template}`);
-  }
   return parts.join(" · ");
+}
+
+/**
+ * 汇总草稿行的约束摘要。
+ *
+ * @param {object} row 参数草稿行。
+ * @returns {string} 简洁约束摘要。
+ */
+export function summarizeRowConstraints(row) {
+  return summarizeConstraints(inputSpec(row));
 }
 
 function collectNamedEntries(rows, kindLabel, buildSpec, errors) {
@@ -705,24 +865,38 @@ function defaultOutputs(nodes) {
   };
 }
 
-function inputRows(inputs) {
+function inputRows(inputs, nodes) {
   if (!inputs || typeof inputs !== "object") return [];
   return Object.entries(inputs).map(([key, spec]) => {
     const target = spec?.target ?? {};
+    const type = spec?.type ?? DEFAULT_INPUT_TYPE;
+    const node = target.node ?? "";
+    const field = target.field ?? "";
+    const hasExplicitDefault =
+      supportsDefaultValue(type) &&
+      Object.hasOwn(spec ?? {}, "default") &&
+      spec.default !== undefined &&
+      spec.default !== null;
+    const orig = findOriginalFieldValue(nodes, node, field);
     return {
       key,
-      type: spec?.type ?? DEFAULT_INPUT_TYPE,
+      type,
       description: spec?.description ?? "",
       visible: spec?.visible ?? true,
       required: Boolean(spec?.required),
-      node: target.node ?? "",
-      field: target.field ?? "",
+      node,
+      field,
       enumText: Array.isArray(spec?.enum) ? spec.enum.map(String).join("\n") : "",
       minLength: editableLimit(spec?.minLength),
       maxLength: editableLimit(spec?.maxLength),
       minimum: editableLimit(spec?.minimum),
       maximum: editableLimit(spec?.maximum),
-      valueTemplate: spec?.value_template ?? "",
+      hasDefault: hasExplicitDefault,
+      defaultText: hasExplicitDefault
+        ? formatDefaultEditable(spec.default, type)
+        : supportsDefaultValue(type) && orig.exists
+          ? formatDefaultEditable(orig.value, type)
+          : "",
     };
   });
 }
@@ -751,20 +925,23 @@ function inputSpec(row) {
     description: String(row.description ?? "").trim(),
   };
   if (!row.visible) spec.visible = false;
-  if (row.required) spec.required = true;
-  if (ENUM_TYPES.has(type)) {
-    const values = parseEnumText(row.enumText, type);
-    if (values.length) spec.enum = values;
+  if (row.visible && row.required) spec.required = true;
+  if (row.visible) {
+    if (ENUM_TYPES.has(type)) {
+      const values = parseEnumText(row.enumText, type);
+      if (values.length) spec.enum = values;
+    }
+    if (TEXT_TYPES.has(type)) {
+      assignLimit(spec, "minLength", row.minLength);
+      assignLimit(spec, "maxLength", row.maxLength);
+    }
+    if (NUMBER_TYPES.has(type)) {
+      assignLimit(spec, "minimum", row.minimum);
+      assignLimit(spec, "maximum", row.maximum);
+    }
   }
-  if (TEXT_TYPES.has(type)) {
-    assignLimit(spec, "minLength", row.minLength);
-    assignLimit(spec, "maxLength", row.maxLength);
-    const valueTemplate = String(row.valueTemplate ?? "").trim();
-    if (!row.visible && valueTemplate) spec.value_template = valueTemplate;
-  }
-  if (NUMBER_TYPES.has(type)) {
-    assignLimit(spec, "minimum", row.minimum);
-    assignLimit(spec, "maximum", row.maximum);
+  if (row.hasDefault && supportsDefaultValue(type)) {
+    spec.default = castDefaultValue(row.defaultText, type);
   }
   spec.target = targetOf(row);
   return spec;
@@ -798,7 +975,6 @@ function assignLimit(spec, name, raw) {
   spec[name] = Number.isFinite(value) ? value : text;
 }
 
-
 export function newInputRow() {
   return {
     key: "",
@@ -813,7 +989,8 @@ export function newInputRow() {
     maxLength: "",
     minimum: "",
     maximum: "",
-    valueTemplate: "",
+    hasDefault: false,
+    defaultText: "",
   };
 }
 
@@ -858,7 +1035,7 @@ function inferTargetFromMessage(message) {
   return null;
 }
 
-export function parseLorasModalItems(items) {
+export function parseLoraCatalogItems(items) {
   return (items ?? []).map((item) => ({
     name: String(item.name ?? ""),
     existsRemote: Boolean(item.exists_remote),
@@ -873,20 +1050,39 @@ export function parseLorasModalItems(items) {
   }));
 }
 
-export function filterLorasModalItems(items, query) {
-  const q = String(query ?? "").trim().toLowerCase();
-  return (Array.isArray(items) ? items : [])
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => {
-      if (!q) return true;
-      return [item.name, item.description, item.triggerText]
-        .join(" ")
-        .toLowerCase()
-        .includes(q);
-    });
+export function isLoraConfigured(item) {
+  if (!item) return false;
+  return Boolean(
+    String(item.description ?? "").trim() ||
+      String(item.triggerText ?? "").trim() ||
+      String(item.strengthText ?? "").trim(),
+  );
 }
 
-export function serializeLorasModalItems(items) {
+export function loraItemSnapshot(item) {
+  if (!item) return "";
+  return JSON.stringify({
+    description: String(item.description ?? ""),
+    triggerText: String(item.triggerText ?? ""),
+    strengthText: String(item.strengthText ?? ""),
+  });
+}
+
+export function filterLoraItems(items, query, statusFilter = "all") {
+  const q = String(query ?? "").trim().toLowerCase();
+  return (Array.isArray(items) ? items : []).filter((item) => {
+    if (statusFilter === "configured" && !isLoraConfigured(item)) return false;
+    if (statusFilter === "unconfigured" && isLoraConfigured(item)) return false;
+    if (statusFilter === "missing" && item.existsRemote) return false;
+    if (!q) return true;
+    return [item.name, item.description, item.triggerText]
+      .join(" ")
+      .toLowerCase()
+      .includes(q);
+  });
+}
+
+export function serializeLoraCatalogItems(items) {
   const payloadItems = [];
   for (const item of items ?? []) {
     const strengthRaw = String(item.strengthText ?? "").trim();

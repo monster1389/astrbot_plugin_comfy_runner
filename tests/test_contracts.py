@@ -118,23 +118,29 @@ def test_fixed_tool_registration_follows_model_visibility(tmp_path, monkeypatch)
         lambda c: c.update(model_visible=False)
         or c["inputs"]["prompt"]["target"].update(node="99"),
         lambda c: c["inputs"]["seed"].update(visible=False, required=True),
-        lambda c: c["inputs"]["prompt"].update(value_template="%date:yyyy-MM-dd%"),
-        lambda c: c["inputs"]["seed"].update(
-            visible=False, value_template="%date:yyyy%"
-        ),
+        lambda c: c["inputs"]["seed"].update(default=-1),
+        lambda c: c["inputs"]["seed"].update(default="not_an_int"),
         lambda c: c["inputs"].update(
             prefix={
                 "type": "string",
                 "description": "前缀",
                 "visible": False,
-                "value_template": "%date:%",
+                "default": "%date:%",
+                "target": {"node": "1", "field": "text"},
+            }
+        ),
+        lambda c: c["inputs"].update(
+            ref={
+                "type": "image",
+                "description": "参考图",
+                "default": "a.png",
                 "target": {"node": "1", "field": "text"},
             }
         ),
     ],
 )
 def test_invalid_contract_prevents_load(tmp_path, monkeypatch, mutator):
-    """节点缺失、隐藏必填或非法 value_template 等契约错误阻止插件加载。"""
+    """节点缺失、隐藏必填或非法 default 等契约错误阻止插件加载。"""
     contract = json.loads(json.dumps(CONTRACT))
     mutator(contract)
     write_contract(tmp_path, contract=contract)

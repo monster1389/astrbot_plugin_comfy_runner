@@ -82,7 +82,7 @@ class ParameterMapping:
     max_length: int | None = None
     minimum: float | None = None
     maximum: float | None = None
-    value_template: str | None = None
+    default: Any = None
 
     @property
     def target(self) -> str:
@@ -482,17 +482,17 @@ def parameter_defaults(
     contract: ToolContract,
     graph: dict[str, Any],
 ) -> dict[str, Any]:
-    """取出可省略参数在工作流里的原值。
+    """取出可省略参数的生效默认值（契约 default 优先于工作流原值）。
 
-    必填参数不会被省略，文件类参数的原理值是 ComfyUI input 目录里的文件名，
-    两者都不展示；目标是连线的字段没有值可展示。
+    必填参数不会被省略，文件类参数的原值是 ComfyUI input 目录里的文件名，
+    两者都不展示；目标是连线的字段在未声明契约默认值时没有值可展示。
 
     Args:
         contract: 工具契约。
         graph: 配对的工作流图。
 
     Returns:
-        可省略且能展示原值的参数名到工作流原值的映射。
+        可省略且能展示默认值的参数名到生效默认值的映射。
 
     Raises:
         ContractError: 参数的目标节点或字段在本次读取的工作流里不存在。
@@ -513,6 +513,9 @@ def parameter_defaults(
             raise ContractError(
                 f"{label}: 参数 {name} 的目标字段 {parameter.target} 不存在"
             )
+        if parameter.default is not None:
+            defaults[name] = parameter.default
+            continue
         value = inputs[parameter.field]
         if is_link_value(value):
             continue
@@ -572,7 +575,7 @@ def _build_contract(path: Path, data: dict[str, Any]) -> ToolContract:
             max_length=spec.get("maxLength"),
             minimum=spec.get("minimum"),
             maximum=spec.get("maximum"),
-            value_template=spec.get("value_template"),
+            default=spec.get("default"),
         )
         for name, spec in data["inputs"].items()
     }
@@ -741,7 +744,7 @@ def _optional_value_errors(
     errors: list[str] = []
     for name in sorted(contract.inputs):
         parameter = contract.inputs[name]
-        if parameter.required:
+        if parameter.required or parameter.default is not None:
             continue
         node = graph.get(parameter.node)
         if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
@@ -760,11 +763,11 @@ def _optional_value_errors(
     return errors
 
 
-def value_template_error(template: str) -> str | None:
-    """校验隐藏参数的时间模板占位符语法。
+def date_template_error(template: str) -> str | None:
+    """校验字符串默认值里的时间占位符语法。
 
     Args:
-        template: 待校验的值模板。
+        template: 待校验的字符串。
 
     Returns:
         错误原因；合法时为 None。
@@ -780,22 +783,22 @@ def value_template_error(template: str) -> str | None:
     return None
 
 
-def expand_value_template(template: str, now: datetime | None = None) -> str:
-    """展开值模板里的 ComfyUI 日期占位符。
+def expand_date_template(template: str, now: datetime | None = None) -> str:
+    """展开字符串里的 ComfyUI 日期占位符。
 
     Args:
-        template: 含 ``%date:...%`` 或 ``%date%`` 的值模板。
+        template: 可能含 ``%date:...%`` 或 ``%date%`` 的字符串。
         now: 基准本地时间；省略时取当前时间。
 
     Returns:
         展开后的字符串。
 
     Raises:
-        ContractError: 模板里包含空的或无效的日期占位符。
+        ContractError: 字符串里包含空的或无效的日期占位符。
     """
-    problem = value_template_error(template)
+    problem = date_template_error(template)
     if problem is not None:
-        raise ContractError(f"value_template 不合法: {problem}")
+        raise ContractError(f"默认值日期占位符不合法: {problem}")
     current = now or datetime.now()
     hour_12 = current.hour % 12 or 12
     tokens = {
@@ -831,23 +834,24 @@ def _visibility_errors(contract: ToolContract, label: str) -> list[str]:
             errors.append(
                 f"{label}: 参数 {name} 对模型不可见，不能声明为必填"
             )
-        if parameter.value_template is None:
+        if parameter.default is None:
             continue
-        if parameter.visible:
+        if parameter.is_reference:
             errors.append(
-                f"{label}: 参数 {name} 对模型可见，不能声明 value_template"
+                f"{label}: 文件类参数 {name} 不能声明默认值"
             )
             continue
-        if parameter.type != "string":
+        validator = Draft202012Validator(_parameter_schema(parameter))
+        for error in validator.iter_errors(parameter.default):
             errors.append(
-                f"{label}: 参数 {name} 类型不是 string，不能声明 value_template"
+                f"{label}: 参数 {name} 的默认值不满足契约: {error.message}"
             )
-            continue
-        problem = value_template_error(parameter.value_template)
-        if problem is not None:
-            errors.append(
-                f"{label}: 参数 {name} 的 value_template 不合法: {problem}"
-            )
+        if isinstance(parameter.default, str):
+            problem = date_template_error(parameter.default)
+            if problem is not None:
+                errors.append(
+                    f"{label}: 参数 {name} 的默认值日期占位符不合法: {problem}"
+                )
     return errors
 
 
