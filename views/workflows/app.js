@@ -6,6 +6,7 @@
  */
 
 import {
+  REMOTE_TYPE_MAP,
   buildInputRowFromField,
   buildOutputRowFromNode,
   collectLocalDraftIssues,
@@ -13,7 +14,12 @@ import {
   draftSnapshot,
   draftToContract,
   draftToSafeObject,
+  mergeValidationItems,
+  newInputRow,
   newLoraRow,
+  newOutputRow,
+  parseLorasModalItems,
+  serializeLorasModalItems,
 } from "./state.js";
 import {
   renderModal,
@@ -30,17 +36,6 @@ const SAVE_ROUTE = "workflow/contract";
 const PREVIEW_ROUTE = "workflow/preview";
 const DELETE_ROUTE = "workflow/delete";
 const LORAS_ROUTE = "loras";
-
-const REMOTE_TYPE_MAP = {
-  INT: "integer",
-  FLOAT: "number",
-  BOOLEAN: "boolean",
-  STRING: "string",
-  COMBO: "string",
-  IMAGE: "image",
-  VIDEO: "video",
-  AUDIO: "audio",
-};
 
 const STRUCTURAL_INPUT_FIELDS = new Set(["type", "node", "field", "visible"]);
 const EMPTY_WORKSPACE_HTML = document.getElementById("workspace")?.innerHTML ?? "";
@@ -475,28 +470,6 @@ function limitText(value) {
   return value === null || value === undefined ? "" : String(value);
 }
 
-function newInputRow() {
-  return {
-    key: "",
-    type: "string",
-    description: "",
-    visible: true,
-    required: false,
-    node: "",
-    field: "",
-    enumText: "",
-    minLength: "",
-    maxLength: "",
-    minimum: "",
-    maximum: "",
-    valueTemplate: "",
-  };
-}
-
-function newOutputRow() {
-  return { key: "", type: "image", node: "", field: "images" };
-}
-
 function addInputFromNodeBrowser(nodeId, fieldName) {
   const node = findNode(nodeId);
   const field = (node?.fields ?? []).find((f) => f.name === fieldName);
@@ -535,29 +508,7 @@ function focusElement(selector) {
 }
 
 function focusIssueTarget(issueIndex) {
-  const items = [];
-  const seen = new Set();
-  for (const issue of state.uiState.localIssues ?? []) {
-    if (!seen.has(issue.message)) {
-      seen.add(issue.message);
-      items.push(issue);
-    }
-  }
-  for (const msg of state.uiState.errors ?? []) {
-    if (!seen.has(msg)) {
-      seen.add(msg);
-      const paramMatch = /参数\s+([a-z0-9_]+)/.exec(msg);
-      const outputMatch = /输出\s+([a-z0-9_]+)/.exec(msg);
-      items.push({
-        message: msg,
-        target: paramMatch
-          ? { kind: "inputKey", key: paramMatch[1] }
-          : outputMatch
-            ? { kind: "outputKey", key: outputMatch[1] }
-            : null,
-      });
-    }
-  }
+  const items = mergeValidationItems(state.uiState.localIssues, state.uiState.errors);
   const target = items[issueIndex]?.target;
   if (!target) return;
 
@@ -590,6 +541,17 @@ function focusIssueTarget(issueIndex) {
     }
     renderWorkspace();
     const fieldId = target.field ? `#output-${index}-${target.field}` : `#output-${index}-key`;
+    focusElement(fieldId);
+    return;
+  }
+  if (target.kind === "lora" || target.kind === "loraKey") {
+    const index =
+      target.kind === "lora"
+        ? target.index
+        : (state.draft.loras ?? []).findIndex((r) => r.key === target.key);
+    renderWorkspace();
+    if (index < 0) return;
+    const fieldId = target.field ? `#lora-${index}-${target.field}` : `#lora-${index}-key`;
     focusElement(fieldId);
   }
 }
@@ -1212,30 +1174,12 @@ function bindEvents() {
   });
 }
 
-async function start() {
-  syncTheme();
-  if (!bridge) {
-    showToast("未检测到 AstrBot 视图 bridge，请从 AstrBot WebUI 插件页打开本视图", "err");
-    return;
-  }
-  await bridge.ready();
-  bindEvents();
-  try {
-    await loadWorkflows();
-  } catch (error) {
-    showError(error);
-  }
-  renderWorkspace({ resetScroll: true });
-}
-
-await start();
-
-
 function updateLoraRow(index, field, target) {
   const row = state.draft?.loras?.[index];
   if (!row || !field) return;
   row[field] = target.value;
   syncDirtyState();
+  refreshValidationStripInPlace();
   scheduleLivePreview();
 }
 
@@ -1257,18 +1201,7 @@ async function openLorasModal() {
     state.modal.loading = false;
     state.modal.remoteAvailable = Boolean(data.remote_available);
     state.modal.remoteError = String(data.remote_error ?? "");
-    state.modal.items = (data.items ?? []).map((item) => ({
-      name: String(item.name ?? ""),
-      existsRemote: Boolean(item.exists_remote),
-      description: String(item.description ?? ""),
-      triggerText: Array.isArray(item.trigger_words)
-        ? item.trigger_words.join(", ")
-        : "",
-      strengthText:
-        item.default_strength === null || item.default_strength === undefined
-          ? ""
-          : String(item.default_strength),
-    }));
+    state.modal.items = parseLorasModalItems(data.items);
     renderModalLayer();
   } catch (err) {
     if (state.modal?.kind !== "loras") return;
@@ -1303,35 +1236,17 @@ function handleModalInput(event) {
 
 async function saveLorasMetadata() {
   if (state.modal?.kind !== "loras") return;
-  const payloadItems = [];
-  for (const item of state.modal.items ?? []) {
-    const strengthRaw = String(item.strengthText ?? "").trim();
-    let defaultStrength = null;
-    if (strengthRaw !== "") {
-      const parsed = Number(strengthRaw);
-      if (!Number.isFinite(parsed)) {
-        state.modal.error = `LoRA ${item.name} 的推荐强度必须是有效数字`;
-        renderModalLayer();
-        return;
-      }
-      defaultStrength = parsed;
-    }
-    const triggerWords = String(item.triggerText ?? "")
-      .split(/[\n,]+/)
-      .map((word) => word.trim())
-      .filter(Boolean);
-    payloadItems.push({
-      name: item.name,
-      description: String(item.description ?? "").trim(),
-      trigger_words: triggerWords,
-      default_strength: defaultStrength,
-    });
+  const serialized = serializeLorasModalItems(state.modal.items);
+  if (serialized.error) {
+    state.modal.error = serialized.error;
+    renderModalLayer();
+    return;
   }
   state.modal.error = "";
   state.modal.saving = true;
   renderModalLayer();
   try {
-    await bridge.apiPost(LORAS_ROUTE, { items: payloadItems });
+    await bridge.apiPost(LORAS_ROUTE, { items: serialized.items });
     state.modal = null;
     renderModalLayer();
     showToast("LoRA 元数据已保存");
@@ -1342,3 +1257,21 @@ async function saveLorasMetadata() {
     renderModalLayer();
   }
 }
+
+async function start() {
+  syncTheme();
+  if (!bridge) {
+    showToast("未检测到 AstrBot 视图 bridge，请从 AstrBot WebUI 插件页打开本视图", "err");
+    return;
+  }
+  await bridge.ready();
+  bindEvents();
+  try {
+    await loadWorkflows();
+  } catch (error) {
+    showError(error);
+  }
+  renderWorkspace({ resetScroll: true });
+}
+
+await start();

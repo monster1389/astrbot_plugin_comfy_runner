@@ -5,17 +5,20 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import aiohttp
 import pytest
 from astrbot.api.message_components import Plain
 from astrbot.api.star import StarTools
+from astrbot.api.web import PluginRequest, bind_request_context
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot_plugin_comfy_runner.main import ComfyUIPlugin
+from starlette.requests import Request
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 EXTERNAL_URL_PREFIX = "http://example.com/"
+WEB_BOUNDARY = "----comfy-runner-test"
 
 
 class FakeContext:
@@ -258,6 +261,83 @@ def sent_texts(event: FakeEvent) -> list[str]:
     ]
 
 
+def call_web_api(
+    plugin,
+    method: str,
+    path: str,
+    query: dict[str, str] | None = None,
+    payload: dict | None = None,
+    files: list[tuple[str, str, bytes]] | None = None,
+) -> tuple[int, dict]:
+    """调用插件注册的真实 Web API handler 并解析响应。
+
+    Args:
+        plugin: 已装配的插件。
+        method: HTTP 方法。
+        path: 注册的路由路径。
+        query: 可选查询参数。
+        payload: 可选 JSON 请求体。
+        files: 可选 multipart 文件列表。
+
+    Returns:
+        ``(状态码, 解析后的 JSON 字典)``。
+    """
+    handler = plugin.context.web_apis[(path, method)]
+    headers = [(b"host", b"testserver")]
+    body = b""
+    if files is not None:
+        body, content_type = _multipart(files)
+        headers.append((b"content-type", content_type.encode("utf-8")))
+    elif payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers.append((b"content-type", b"application/json"))
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "query_string": urlencode(query or {}).encode("utf-8"),
+        "headers": headers,
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "client": ("testclient", 123),
+        "http_version": "1.1",
+        "root_path": "",
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    plugin_request = PluginRequest(
+        Request(scope, receive),
+        plugin_name="astrbot_plugin_comfy_runner",
+    )
+
+    async def scenario():
+        with bind_request_context(plugin_request):
+            return await handler()
+
+    response = asyncio.run(scenario())
+    return response.status_code, json.loads(response.body)
+
+
+def _multipart(files: list[tuple[str, str, bytes]]) -> tuple[bytes, str]:
+    chunks = []
+    for name, filename, content in files:
+        chunks.append(
+            f'--{WEB_BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"; '
+            f'filename="{filename}"\r\nContent-Type: application/json\r\n\r\n'.encode()
+            + content
+            + b"\r\n"
+        )
+    chunks.append(f"--{WEB_BOUNDARY}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={WEB_BOUNDARY}"
+
+
 async def _collect(gen) -> list:
     return [item async for item in gen]
 
@@ -265,15 +345,17 @@ async def _collect(gen) -> list:
 class FakeResponse:
     """假 HTTP 响应，供真实客户端解析。"""
 
-    def __init__(self, status: int, body: bytes) -> None:
-        """记录状态码与响应体。
+    def __init__(self, status: int, body: bytes, delay: float = 0.0) -> None:
+        """记录状态码、响应体与可选延迟。
 
         Args:
             status: HTTP 状态码。
             body: 响应体字节。
+            delay: 进入上下文前等待的秒数。
         """
         self.status = status
         self._body = body
+        self._delay = delay
 
     async def text(self) -> str:
         """返回响应体文本。"""
@@ -289,6 +371,8 @@ class FakeResponse:
 
     async def __aenter__(self) -> "FakeResponse":
         """进入上下文。"""
+        if self._delay > 0:
+            await asyncio.sleep(self._delay)
         return self
 
     async def __aexit__(self, *exc_info) -> bool:
@@ -317,6 +401,7 @@ class FakeComfyServer:
         self.view_response = (200, b"png-bytes")
         self.object_info: dict[str, dict] = {}
         self.object_info_status = 200
+        self.object_info_delay = 0.0
         self.uploads: list[tuple[str, bytes]] = []
         self.upload_response: tuple[int, object] | None = None
         self.external_response = (200, b"external-bytes")
@@ -390,18 +475,22 @@ class FakeComfyServer:
                 return _response(200, self.view_by_filename[filename])
             return _response(*self.view_response)
         if "/object_info/" in url:
-            return _response(self.object_info_status, self.object_info)
+            return _response(
+                self.object_info_status,
+                self.object_info,
+                delay=self.object_info_delay,
+            )
         if url.startswith(EXTERNAL_URL_PREFIX):
             return _response(*self.external_response)
         raise AssertionError(f"未预期的 GET: {url}")
 
 
-def _response(status: int, body: object) -> FakeResponse:
+def _response(status: int, body: object, delay: float = 0.0) -> FakeResponse:
     if isinstance(body, bytes):
-        return FakeResponse(status, body)
+        return FakeResponse(status, body, delay=delay)
     if isinstance(body, str):
-        return FakeResponse(status, body.encode("utf-8"))
-    return FakeResponse(status, json.dumps(body).encode("utf-8"))
+        return FakeResponse(status, body.encode("utf-8"), delay=delay)
+    return FakeResponse(status, json.dumps(body).encode("utf-8"), delay=delay)
 
 
 def _form_fields(form) -> list[tuple[dict, bytes]]:

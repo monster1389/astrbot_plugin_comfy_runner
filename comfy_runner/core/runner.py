@@ -34,22 +34,14 @@ from ..infra.media import (
 )
 from ..infra.sqlite import (
     TERMINAL_TASK_STATUSES,
-    LoraStore,
     StoredArtifact,
     TaskRecord,
     TaskStore,
 )
 from .loras import (
-    LORA_LOADER,
+    LoraCatalog,
     LoraSpec,
     apply_loras,
-    extract_remote_loras,
-    has_non_empty_lora_items,
-    lora_target_errors,
-    query_slot_loras,
-    read_default_loras,
-    resolve_lora_selections,
-    supports_clip,
 )
 from .workflows import (
     ContractError,
@@ -59,8 +51,7 @@ from .workflows import (
     contract_view,
     expand_value_template,
     extract_execution_result,
-    input_target_errors,
-    read_workflow,
+    load_verified_graph,
     validate_arguments,
 )
 
@@ -237,7 +228,7 @@ class WorkflowRunner:
         contracts: Sequence[ToolContract],
         artifacts: TempArtifactStore,
         tasks: TaskStore,
-        loras: LoraStore | None = None,
+        loras: LoraCatalog,
     ) -> None:
         """记录入口需要的依赖并初始化并发名额、后台任务与契约集合。
 
@@ -248,7 +239,7 @@ class WorkflowRunner:
             contracts: 全部可用工作流契约。
             artifacts: 临时产物存储。
             tasks: 持久化任务账本。
-            loras: 可选全局 LoRA 元数据存储；缺省时复用 tasks 所在数据库。
+            loras: LoRA 目录与解析协调器。
         """
         self.access = access
         self.client = client
@@ -256,7 +247,7 @@ class WorkflowRunner:
         self._jobs = BackgroundJobs()
         self.artifacts = artifacts
         self.tasks = tasks
-        self.loras = loras if loras is not None else LoraStore(tasks.db_path)
+        self.loras = loras
         self._contracts: dict[str, ToolContract] = {
             contract.name: contract for contract in contracts
         }
@@ -355,53 +346,21 @@ class WorkflowRunner:
             raise ContractError("参数 lora_slot 必须是字符串")
 
         contract = self._contract(workflow)
-        graph = read_workflow(contract.workflow_path)
-        problems = input_target_errors(contract, graph, contract.path.name)
-        problems.extend(lora_target_errors(contract.loras, graph, contract.path.name))
-        if problems:
-            raise ContractError("\n".join(problems))
+        graph = load_verified_graph(contract)
 
         if lora_query is None and lora_slot is None:
             return contract_view(contract, graph)
 
-        if not contract.loras:
-            raise ContractError(f"工作流 {contract.name} 未声明任何 LoRA 挂载点")
-
-        if lora_slot is not None:
-            if lora_slot not in contract.loras:
-                available = ", ".join(sorted(contract.loras))
-                raise ContractError(
-                    f"未知的 LoRA 挂载点 {lora_slot!r}，可选: {available}"
-                )
-            target_slots = [lora_slot]
-        else:
-            target_slots = sorted(contract.loras)
-
-        query_text = lora_query if lora_query is not None else "*"
-        definition = await self.client.object_info(LORA_LOADER)
-        remote_names = extract_remote_loras(definition)
-        metadata_map = self.loras.list_all()
-
-        slots_view: dict[str, Any] = {}
-        for slot_name in target_slots:
-            mapping = contract.loras[slot_name]
-            node = graph[mapping.node]
-            slots_view[slot_name] = {
-                "description": mapping.description,
-                "supports_clip": supports_clip(node),
-                "default": read_default_loras(node),
-                **query_slot_loras(
-                    remote_names,
-                    metadata_map,
-                    mapping.allow,
-                    query_text,
-                ),
-            }
-        return {
-            "workflow": contract.name,
-            "query": query_text.strip() or "*",
-            "loras": slots_view,
-        }
+        try:
+            return await self.loras.inspect_slots(
+                contract.name,
+                contract.loras,
+                graph,
+                query=lora_query,
+                slot=lora_slot,
+            )
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
 
     async def execute_workflow(
         self,
@@ -474,27 +433,15 @@ class WorkflowRunner:
         validate_arguments(contract, values)
         self._check_sensitive(contract, event, values)
 
-        graph = read_workflow(contract.workflow_path)
-        problems = input_target_errors(contract, graph, contract.path.name)
-        problems.extend(lora_target_errors(contract.loras, graph, contract.path.name))
-        if problems:
-            raise ContractError("\n".join(problems))
+        graph = load_verified_graph(contract)
 
         lora_selections: dict[str, list[LoraSpec]] | None = None
         if loras is not None:
-            remote_names: list[str] | None = None
-            metadata_map = {}
-            if has_non_empty_lora_items(loras):
-                definition = await self.client.object_info(LORA_LOADER)
-                remote_names = extract_remote_loras(definition)
-                metadata_map = self.loras.list_all()
             try:
-                lora_selections = resolve_lora_selections(
+                lora_selections = await self.loras.resolve_for_execution(
                     contract.loras,
                     graph,
                     loras,
-                    remote_names,
-                    metadata_map,
                 )
             except ValueError as exc:
                 raise ContractError(str(exc)) from exc
@@ -807,13 +754,7 @@ class WorkflowRunner:
         lora_selections: dict[str, list[LoraSpec]] | None = None,
     ) -> str:
         if graph is None:
-            graph = read_workflow(contract.workflow_path)
-            problems = input_target_errors(contract, graph, contract.path.name)
-            problems.extend(
-                lora_target_errors(contract.loras, graph, contract.path.name)
-            )
-            if problems:
-                raise ContractError("\n".join(problems))
+            graph = load_verified_graph(contract)
 
         uploaded_map = pre_uploaded or {}
         values = dict(arguments)

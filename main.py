@@ -8,6 +8,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
+from .comfy_runner.core.loras import LoraCatalog
 from .comfy_runner.core.runner import WorkflowRunner
 from .comfy_runner.core.workflows import WorkflowCatalog, load_contracts
 from .comfy_runner.entries import commands
@@ -55,7 +56,10 @@ class ComfyUIPlugin(Star):
         artifacts = TempArtifactStore(self.cfg.temp_dir, self.client.download)
         artifacts.clear()
         self.tasks = TaskStore(self.cfg.tasks_db_path)
-        self.loras = LoraStore(self.cfg.tasks_db_path)
+        self.loras = LoraCatalog(
+            self.client.object_info,
+            LoraStore(self.cfg.tasks_db_path),
+        )
         self.catalog = WorkflowCatalog(
             self.cfg.workflow_dir,
             PLUGIN_DIR,

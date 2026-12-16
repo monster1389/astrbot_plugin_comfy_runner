@@ -15,22 +15,24 @@ from astrbot.api import logger
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
-from ..infra.comfy import ComfyError, artifact_ref, ensure_success
+from ..infra.comfy import (
+    OBJECT_INFO_TIMEOUT_SECONDS,
+    ComfyError,
+    artifact_ref,
+    ensure_success,
+    is_link_value,
+)
 from ..infra.sqlite import StoredArtifact
 from .loras import (
-    LORA_LOADER,
     SUPPORTED_LORA_CLASSES,
     LoraMapping,
-    extract_remote_loras,
     lora_target_errors,
-    read_default_loras,
-    supports_clip,
+    slot_summary,
 )
 
 CONTRACT_SUFFIX = ".tool.json"
 WORKFLOW_SUFFIX = ".json"
 LEGACY_SUFFIXES = (".steps.json", ".lora.json")
-OBJECT_INFO_TIMEOUT_SECONDS = 4.0
 SCHEMA_RELATIVE_PATH = Path("schemas") / "tool-contract-v1.schema.json"
 JSON_TYPES = {
     "string": "string",
@@ -296,6 +298,26 @@ def validate_contract(contract: ToolContract) -> list[str]:
     return errors
 
 
+def load_verified_graph(contract: ToolContract) -> dict[str, Any]:
+    """读取工作流并校验参数映射与 LoRA 映射目标是否成立。
+
+    Args:
+        contract: 工具契约。
+
+    Returns:
+        校验通过的工作流图副本。
+
+    Raises:
+        ContractError: 工作流无法读取或任一输入/LoRA 映射失效。
+    """
+    graph = read_workflow(contract.workflow_path)
+    problems = input_target_errors(contract, graph, contract.path.name)
+    problems.extend(lora_target_errors(contract.loras, graph, contract.path.name))
+    if problems:
+        raise ContractError("\n".join(problems))
+    return graph
+
+
 def graph_target_errors(
     contract: ToolContract,
     graph: dict[str, Any],
@@ -450,13 +472,8 @@ def contract_view(
     }
     if contract.loras:
         view["loras"] = {
-            name: {
-                "description": mapping.description,
-                "default": read_default_loras(graph[mapping.node]),
-                "supports_clip": supports_clip(graph[mapping.node]),
-            }
+            name: slot_summary(contract.loras[name], graph[contract.loras[name].node])
             for name in sorted(contract.loras)
-            for mapping in (contract.loras[name],)
         }
     return view
 
@@ -898,23 +915,6 @@ def _scalar_marker(spec: Any) -> str | None:
     return head if isinstance(head, str) and head in DECLARED_MARKERS else None
 
 
-def is_link_value(value: Any) -> bool:
-    """判断一个节点输入值是不是指向其他节点输出的连线。
-
-    Args:
-        value: 工作流节点里的输入值。
-
-    Returns:
-        形如 ``[节点 ID, 输出序号]`` 时返回 True。
-    """
-    return (
-        isinstance(value, list)
-        and len(value) == 2
-        and isinstance(value[0], str)
-        and isinstance(value[1], int)
-        and not isinstance(value[1], bool)
-    )
-
 @dataclass(frozen=True, slots=True)
 class ContractReport:
     """一个契约文件的检查结果。"""
@@ -1192,18 +1192,6 @@ class WorkflowCatalog:
     def clear_node_cache(self) -> None:
         """清空进程级节点定义缓存。"""
         self._node_def_cache.clear()
-
-    async def remote_loras(self) -> list[str]:
-        """实时读取 ComfyUI 远端可用的 LoRA 文件名列表。
-
-        Returns:
-            去重后的 LoRA 相对路径列表。
-        """
-        definition = await asyncio.wait_for(
-            self._fetch_object_info(LORA_LOADER),
-            timeout=self._object_info_timeout,
-        )
-        return extract_remote_loras(definition)
 
     def stems(self) -> list[str]:
         """列出目录内全部工作流与孤立契约的 stem。"""

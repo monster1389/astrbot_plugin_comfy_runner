@@ -23,15 +23,14 @@ from astrbot.core.utils.session_waiter import (
 from ..core.runner import WorkflowRejected, WorkflowRunner
 from ..core.workflows import (
     CONTRACT_SUFFIX,
+    WORKFLOW_SUFFIX,
     ContractError,
     ContractReport,
     ParameterMapping,
     ToolContract,
     WorkflowCatalog,
-    input_target_errors,
-    is_aux_file,
+    load_verified_graph,
     parameter_defaults,
-    read_workflow,
     validate_parameter_value,
 )
 from ..infra.access import AccessController, group_id, scoped_id
@@ -445,10 +444,7 @@ class InteractiveManager:
 def _prepare_contract(
     contract: ToolContract,
 ) -> tuple[tuple[ParameterMapping, ...], dict[str, Any]]:
-    graph = read_workflow(contract.workflow_path)
-    problems = input_target_errors(contract, graph, contract.path.name)
-    if problems:
-        raise ContractError("\n".join(problems))
+    graph = load_verified_graph(contract)
     params = tuple(param for param in contract.inputs.values() if param.visible)
     defaults = parameter_defaults(contract, graph)
     return params, defaults
@@ -757,9 +753,11 @@ async def list_workflows(ctx: CommandContext, event: AstrMessageEvent) -> str:
         return "❌ 工作流目录不存在"
 
     reports = {report.path: report for report in ctx.catalog.inspect_all()}
-    files = sorted(
-        path.name for path in workflow_dir.glob("*.json") if not is_aux_file(path.name)
-    )
+    files = [
+        f"{stem}{WORKFLOW_SUFFIX}"
+        for stem in ctx.catalog.stems()
+        if (workflow_dir / f"{stem}{WORKFLOW_SUFFIX}").exists()
+    ]
 
     run_index = {
         contract.name: index for index, contract in enumerate(ctx.contracts, start=1)

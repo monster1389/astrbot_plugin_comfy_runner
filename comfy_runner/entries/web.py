@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Callable
 from typing import Any
 
 from astrbot.api.star import Context
 from astrbot.api.web import JSONResponse, error_response, json_response, request
 
+from ..core.loras import LoraCatalog
 from ..core.workflows import (
     WORKFLOW_SUFFIX,
     ContractError,
@@ -17,8 +17,6 @@ from ..core.workflows import (
     is_aux_file,
     is_safe_stem,
 )
-from ..infra.comfy import ComfyError
-from ..infra.sqlite import LoraStore
 
 PLUGIN_NAME = "astrbot_plugin_comfy_runner"
 BASE_ROUTE = f"/{PLUGIN_NAME}"
@@ -32,7 +30,7 @@ class WebController:
         catalog: WorkflowCatalog,
         active_tools_fn: Callable[[], list[str]],
         reload_fn: Callable[[], tuple[str, ...]],
-        lora_store: LoraStore | None = None,
+        loras: LoraCatalog,
     ) -> None:
         """记录 Web API 需要的窄依赖。
 
@@ -40,12 +38,12 @@ class WebController:
             catalog: 工作流目录管理器。
             active_tools_fn: 返回当前对模型可见工具名列表的回调。
             reload_fn: 热刷新工具契约的回调。
-            lora_store: 可选全局 LoRA 元数据存储。
+            loras: LoRA 目录与元数据协调器。
         """
         self.catalog = catalog
         self._active_tools = active_tools_fn
         self._reload = reload_fn
-        self.lora_store = lora_store
+        self.loras = loras
 
     def register(self, context: Context) -> None:
         """把固定路由注册到 AstrBot 的插件 Web API。
@@ -256,47 +254,7 @@ class WebController:
         Returns:
             包含远端状态与合并后 LoRA 条目的响应。
         """
-        if self.lora_store is None:
-            return error_response("未配置 LoRA 元数据存储", status_code=500)
-        stored = self.lora_store.list_all()
-        remote_names: list[str] = []
-        remote_available = True
-        remote_error = ""
-        try:
-            remote_names = await self.catalog.remote_loras()
-        except (ComfyError, TimeoutError) as exc:
-            remote_available = False
-            remote_error = str(exc) or "拉取远端 LoRA 列表超时"
-
-        remote_set = set(remote_names)
-        ordered_names = list(remote_names)
-        for name in sorted(stored):
-            if name not in remote_set:
-                ordered_names.append(name)
-
-        items: list[dict[str, Any]] = []
-        for name in ordered_names:
-            meta = stored.get(name)
-            items.append(
-                {
-                    "name": name,
-                    "exists_remote": name in remote_set,
-                    "description": meta.description if meta is not None else "",
-                    "trigger_words": (
-                        list(meta.trigger_words) if meta is not None else []
-                    ),
-                    "default_strength": (
-                        meta.default_strength if meta is not None else None
-                    ),
-                }
-            )
-        return json_response(
-            {
-                "remote_available": remote_available,
-                "remote_error": remote_error,
-                "items": items,
-            }
-        )
+        return json_response(await self.loras.list_with_metadata())
 
     async def save_loras(self) -> JSONResponse:
         """批量保存或清理全局 LoRA 元数据。
@@ -304,59 +262,14 @@ class WebController:
         Returns:
             保存后的元数据总数响应；参数非法时返回 400。
         """
-        if self.lora_store is None:
-            return error_response("未配置 LoRA 元数据存储", status_code=500)
         payload = await request.json(default={})
         if not isinstance(payload, dict):
             return error_response("请求体必须是 JSON 对象", status_code=400)
-        raw_items = payload.get("items")
-        if not isinstance(raw_items, list):
-            return error_response("字段 items 必须是数组", status_code=400)
-
-        entries: list[tuple[str, str, list[str], float | None]] = []
-        for index, item in enumerate(raw_items, start=1):
-            if not isinstance(item, dict):
-                return error_response(f"第 {index} 条 LoRA 必须是对象", status_code=400)
-            name = item.get("name")
-            if not isinstance(name, str) or not name.strip():
-                return error_response(f"第 {index} 条缺少 LoRA 名称", status_code=400)
-            desc = item.get("description", "")
-            if not isinstance(desc, str):
-                return error_response(
-                    f"第 {index} 条 description 必须是字符串",
-                    status_code=400,
-                )
-            raw_words = item.get("trigger_words", [])
-            if not isinstance(raw_words, list) or not all(
-                isinstance(word, str) for word in raw_words
-            ):
-                return error_response(
-                    f"第 {index} 条 trigger_words 必须是字符串数组",
-                    status_code=400,
-                )
-            raw_strength = item.get("default_strength")
-            strength: float | None = None
-            if raw_strength is not None and raw_strength != "":
-                if isinstance(raw_strength, bool) or not isinstance(
-                    raw_strength, (int, float)
-                ):
-                    return error_response(
-                        f"第 {index} 条 default_strength 必须是数字",
-                        status_code=400,
-                    )
-                strength = float(raw_strength)
-                if not math.isfinite(strength):
-                    return error_response(
-                        f"第 {index} 条 default_strength 必须是有限数字",
-                        status_code=400,
-                    )
-            entries.append((name, desc, raw_words, strength))
-
         try:
-            self.lora_store.upsert_many(entries)
+            saved = self.loras.save_metadata(payload.get("items"))
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
-        return json_response({"saved": len(entries)})
+        return json_response({"saved": saved})
 
     def _with_active_tools(self, detail: dict[str, Any]) -> dict[str, Any]:
         return {**detail, "active_tools": self._active_tools()}

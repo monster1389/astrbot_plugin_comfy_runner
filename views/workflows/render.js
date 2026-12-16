@@ -8,8 +8,10 @@
 import {
   buildInspectPreview,
   draftToSafeObject,
+  filterLorasModalItems,
   formatOriginalValue,
   formatRawValue,
+  mergeValidationItems,
 } from "./state.js";
 
 const INPUT_TYPES = [
@@ -408,34 +410,8 @@ function renderInlineConfirm(hint) {
   ].join("");
 }
 
-function mergeValidationItems(state) {
-  const items = [];
-  const seen = new Set();
-  for (const issue of state.localIssues ?? []) {
-    if (!seen.has(issue.message)) {
-      seen.add(issue.message);
-      items.push({ message: issue.message, target: issue.target, source: "本地" });
-    }
-  }
-  for (const msg of state.errors ?? []) {
-    if (!seen.has(msg)) {
-      seen.add(msg);
-      items.push({ message: msg, target: inferTargetFromMessage(msg), source: "校验" });
-    }
-  }
-  return items;
-}
-
-function inferTargetFromMessage(message) {
-  const paramMatch = /参数\s+([a-z0-9_]+)/.exec(message);
-  if (paramMatch) return { kind: "inputKey", key: paramMatch[1] };
-  const outputMatch = /输出\s+([a-z0-9_]+)/.exec(message);
-  if (outputMatch) return { kind: "outputKey", key: outputMatch[1] };
-  return null;
-}
-
 function renderValidationStrip(state) {
-  const items = mergeValidationItems(state);
+  const items = mergeValidationItems(state.localIssues, state.errors);
   if (items.length === 0) {
     return (
       `<div id="validation-strip" class="validation-strip is-ok">` +
@@ -959,6 +935,14 @@ function renderInspectPanel(detail, draft, state) {
     `</div>`,
     `<h4 class="subhead">可见参数</h4>`,
     paramRows,
+    localPreview.loras.length
+      ? `<h4 class="subhead">LoRA 挂载点</h4><div class="ws-meta-row">${localPreview.loras
+          .map(
+            (l) =>
+              `<span class="meta-chip"><code>${escapeHtml(l.key)}</code> · 节点 ${escapeHtml(l.node || "?")}</span>`,
+          )
+          .join("")}</div>`
+      : "",
     `<h4 class="subhead">交付产物（输出映射）</h4>`,
     `<div class="ws-meta-row">${outputChips || '<span class="muted-text">暂无输出映射</span>'}</div>`,
     `</div>`,
@@ -1161,21 +1145,7 @@ function renderLoraRow(detail, row, index) {
 }
 
 function renderLorasModal(modal) {
-  const query = String(modal.query ?? "").trim().toLowerCase();
-  const items = Array.isArray(modal.items) ? modal.items : [];
-  const filtered = items
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => {
-      if (!query) return true;
-      const haystack = [
-        item.name,
-        item.description,
-        item.triggerText,
-      ]
-        .join(" ")
-        .toLowerCase();
-      return haystack.includes(query);
-    });
+  const filtered = filterLorasModalItems(modal.items, modal.query);
 
   const statusNotice = modal.loading
     ? `<p class="muted-text">正在读取远端 LoRA 列表与元数据...</p>`

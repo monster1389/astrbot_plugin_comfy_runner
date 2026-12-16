@@ -3,13 +3,9 @@
 import asyncio
 import json
 from pathlib import Path
-from urllib.parse import urlencode
 
-from astrbot.api.web import PluginRequest, bind_request_context
-from helpers import FakeComfyServer, make_plugin
-from starlette.requests import Request
+from helpers import FakeComfyServer, call_web_api, make_plugin
 
-BOUNDARY = "----comfy-runner-test"
 ROOT = "/astrbot_plugin_comfy_runner"
 LIST_ROUTE = f"{ROOT}/workflows"
 DETAIL_ROUTE = f"{ROOT}/workflow"
@@ -76,77 +72,7 @@ def write_workflow_only(tmp_path: Path) -> Path:
     return workflow_dir
 
 
-def make_request(
-    method: str,
-    path: str,
-    query: dict[str, str] | None = None,
-    payload: dict | None = None,
-    files: list[tuple[str, str, bytes]] | None = None,
-) -> PluginRequest:
-    """构造绑定到插件 Web API 的真实请求对象。"""
-    headers = [(b"host", b"testserver")]
-    body = b""
-    if files is not None:
-        body, content_type = _multipart(files)
-        headers.append((b"content-type", content_type.encode("utf-8")))
-    elif payload is not None:
-        body = json.dumps(payload).encode("utf-8")
-        headers.append((b"content-type", b"application/json"))
-    scope = {
-        "type": "http",
-        "method": method,
-        "path": path,
-        "query_string": urlencode(query or {}).encode("utf-8"),
-        "headers": headers,
-        "scheme": "http",
-        "server": ("testserver", 80),
-        "client": ("testclient", 123),
-        "http_version": "1.1",
-        "root_path": "",
-    }
-    state = {"sent": False}
-
-    async def receive():
-        if state["sent"]:
-            return {"type": "http.disconnect"}
-        state["sent"] = True
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    return PluginRequest(
-        Request(scope, receive),
-        plugin_name="astrbot_plugin_comfy_runner",
-    )
-
-
-def call_api(
-    plugin,
-    method: str,
-    path: str,
-    **kwargs,
-) -> tuple[int, dict]:
-    """调用插件注册的真实 Web API handler 并解析响应。"""
-    handler = plugin.context.web_apis[(path, method)]
-    plugin_request = make_request(method, path, **kwargs)
-
-    async def scenario():
-        with bind_request_context(plugin_request):
-            return await handler()
-
-    response = asyncio.run(scenario())
-    return response.status_code, json.loads(response.body)
-
-
-def _multipart(files: list[tuple[str, str, bytes]]) -> tuple[bytes, str]:
-    chunks = []
-    for name, filename, content in files:
-        chunks.append(
-            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"; '
-            f'filename="{filename}"\r\nContent-Type: application/json\r\n\r\n'.encode()
-            + content
-            + b"\r\n"
-        )
-    chunks.append(f"--{BOUNDARY}--\r\n".encode())
-    return b"".join(chunks), f"multipart/form-data; boundary={BOUNDARY}"
+call_api = call_web_api
 
 
 def test_list_workflows_reports_paired_unpaired_orphan_and_remote(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -292,10 +293,7 @@ class TaskStore:
             return [self._build_record(conn, row) for row in rows]
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        return _connect_sqlite(self.db_path)
 
     def _init_db(self) -> None:
         with closing(self._connect()) as conn, conn:
@@ -430,120 +428,41 @@ class LoraStore:
         Returns:
             按 LoRA 文件名索引的元数据字典。
         """
-        with closing(self._connect()) as conn:
+        with closing(_connect_sqlite(self.db_path)) as conn:
             rows = conn.execute(
                 "SELECT * FROM lora_metadata ORDER BY name ASC"
             ).fetchall()
         return {str(row["name"]): _row_to_lora_metadata(row) for row in rows}
 
-    def get_many(self, names: Sequence[str]) -> dict[str, LoraMetadata]:
-        """批量读取指定 LoRA 文件名的元数据。
-
-        Args:
-            names: 目标 LoRA 文件名序列。
-
-        Returns:
-            命中的 ``文件名 -> LoraMetadata`` 映射。
-        """
-        unique = list(dict.fromkeys(name for name in names if name))
-        if not unique:
-            return {}
-        placeholders = ", ".join("?" for _ in unique)
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
-                f"SELECT * FROM lora_metadata WHERE name IN ({placeholders})",
-                unique,
-            ).fetchall()
-        return {str(row["name"]): _row_to_lora_metadata(row) for row in rows}
-
-    def upsert(
-        self,
-        name: str,
-        description: str = "",
-        trigger_words: Sequence[str] = (),
-        default_strength: float | None = None,
-    ) -> LoraMetadata | None:
-        """写入或更新单条 LoRA 元数据；三项皆空时删除记录。
-
-        Args:
-            name: LoRA 相对路径。
-            description: 用途、角色或画风说明。
-            trigger_words: 触发词列表。
-            default_strength: 可选推荐强度。
-
-        Returns:
-            保存后的元数据对象；记录被清空删除时返回 None。
-
-        Raises:
-            ValueError: LoRA 名称为空或推荐强度非法。
-        """
-        cleaned_name = name.strip()
-        if not cleaned_name:
-            raise ValueError("LoRA 名称不能为空")
-        cleaned_desc, cleaned_words, strength = _clean_lora_fields(
-            description,
-            trigger_words,
-            default_strength,
-        )
-        now = time.time()
-        with closing(self._connect()) as conn, conn:
-            if not cleaned_desc and not cleaned_words and strength is None:
-                conn.execute(
-                    "DELETE FROM lora_metadata WHERE name = ?",
-                    (cleaned_name,),
-                )
-                return None
-            conn.execute(
-                "INSERT INTO lora_metadata ("
-                "name, description, trigger_words_json, default_strength, updated_at"
-                ") VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET "
-                "description = excluded.description, "
-                "trigger_words_json = excluded.trigger_words_json, "
-                "default_strength = excluded.default_strength, "
-                "updated_at = excluded.updated_at",
-                (
-                    cleaned_name,
-                    cleaned_desc,
-                    json.dumps(list(cleaned_words), ensure_ascii=False),
-                    strength,
-                    now,
-                ),
-            )
-        return LoraMetadata(
-            name=cleaned_name,
-            description=cleaned_desc,
-            trigger_words=cleaned_words,
-            default_strength=strength,
-            updated_at=now,
-        )
-
     def upsert_many(
         self,
-        items: Sequence[tuple[str, str, Sequence[str], float | None]],
+        items: Sequence[tuple[str, Any, Any, Any]],
     ) -> None:
-        """在单个事务内批量更新或清理多条 LoRA 元数据。
+        """在单个事务内批量更新或清理多条 LoRA 元数据；三项皆空时删除记录。
 
         Args:
             items: ``(name, description, trigger_words, default_strength)`` 元组序列。
 
         Raises:
-            ValueError: 任一条目的名称为空或推荐强度非法。
+            ValueError: 任一条目的名称为空、字段类型不符或推荐强度非法。
         """
         prepared: list[tuple[str, str, tuple[str, ...], float | None]] = []
-        for name, description, trigger_words, default_strength in items:
-            cleaned_name = name.strip()
-            if not cleaned_name:
-                raise ValueError("LoRA 名称不能为空")
+        for index, (name, description, trigger_words, default_strength) in enumerate(
+            items,
+            start=1,
+        ):
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"第 {index} 条缺少 LoRA 名称")
             cleaned_desc, cleaned_words, strength = _clean_lora_fields(
                 description,
                 trigger_words,
                 default_strength,
+                index=index,
             )
-            prepared.append((cleaned_name, cleaned_desc, cleaned_words, strength))
+            prepared.append((name.strip(), cleaned_desc, cleaned_words, strength))
 
         now = time.time()
-        with closing(self._connect()) as conn, conn:
+        with closing(_connect_sqlite(self.db_path)) as conn, conn:
             for cleaned_name, cleaned_desc, cleaned_words, strength in prepared:
                 if not cleaned_desc and not cleaned_words and strength is None:
                     conn.execute(
@@ -570,30 +489,8 @@ class LoraStore:
                     ),
                 )
 
-    def delete(self, name: str) -> bool:
-        """删除单条 LoRA 元数据记录。
-
-        Args:
-            name: LoRA 相对路径。
-
-        Returns:
-            实际删除了记录时为 True。
-        """
-        with closing(self._connect()) as conn, conn:
-            cursor = conn.execute(
-                "DELETE FROM lora_metadata WHERE name = ?",
-                (name,),
-            )
-            return cursor.rowcount > 0
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
-
     def _init_db(self) -> None:
-        with closing(self._connect()) as conn, conn:
+        with closing(_connect_sqlite(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS lora_metadata (
@@ -607,11 +504,26 @@ class LoraStore:
             )
 
 
+def _connect_sqlite(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
 def _clean_lora_fields(
-    description: str,
-    trigger_words: Sequence[str],
-    default_strength: float | None,
+    description: Any,
+    trigger_words: Any,
+    default_strength: Any,
+    *,
+    index: int,
 ) -> tuple[str, tuple[str, ...], float | None]:
+    if not isinstance(description, str):
+        raise ValueError(f"第 {index} 条 description 必须是字符串")
+    if not isinstance(trigger_words, (list, tuple)) or not all(
+        isinstance(word, str) for word in trigger_words
+    ):
+        raise ValueError(f"第 {index} 条 trigger_words 必须是字符串数组")
     cleaned_desc = description.strip()
     cleaned_words: list[str] = []
     seen: set[str] = set()
@@ -621,12 +533,14 @@ def _clean_lora_fields(
             seen.add(text)
             cleaned_words.append(text)
     strength: float | None = None
-    if default_strength is not None:
+    if default_strength is not None and default_strength != "":
         if isinstance(default_strength, bool) or not isinstance(
             default_strength, (int, float)
         ):
-            raise ValueError("推荐强度必须是数字")
+            raise ValueError(f"第 {index} 条 default_strength 必须是数字")
         strength = float(default_strength)
+        if not math.isfinite(strength):
+            raise ValueError(f"第 {index} 条 default_strength 必须是有限数字")
     return cleaned_desc, tuple(cleaned_words), strength
 
 

@@ -1,12 +1,16 @@
 """LoRA 契约映射、按需查询、执行写入与 Web 元数据管理的行为测试。"""
 
-import asyncio
 import json
 from pathlib import Path
 
-from astrbot.api.web import PluginRequest, bind_request_context
-from helpers import FakeComfyServer, FakeEvent, make_plugin, run_tool
-from starlette.requests import Request
+from helpers import (
+    FakeComfyServer,
+    FakeEvent,
+    call_web_api,
+    collect,
+    make_plugin,
+    run_tool,
+)
 
 LORAS_ROUTE = "/astrbot_plugin_comfy_runner/loras"
 
@@ -162,43 +166,9 @@ def setup_plugin(tmp_path: Path, monkeypatch, pairs: list[tuple[str, dict, dict]
     return plugin, context, server
 
 
-def call_web(
-    plugin,
-    method: str,
-    route: str,
-    body: dict | None = None,
-) -> tuple[int, dict]:
-    """经插件注册的 Web API 入口发送请求并解析响应。"""
-    handler = plugin.context.web_apis[(route, method)]
-    raw = json.dumps(body).encode("utf-8") if body is not None else b""
-    headers = [(b"content-type", b"application/json")] if body is not None else []
-    scope = {
-        "type": "http",
-        "method": method,
-        "path": route,
-        "query_string": b"",
-        "headers": headers,
-    }
-    sent = False
-
-    async def receive():
-        nonlocal sent
-        if sent:
-            return {"type": "http.disconnect"}
-        sent = True
-        return {"type": "http.request", "body": raw, "more_body": False}
-
-    plugin_req = PluginRequest(
-        Request(scope, receive),
-        plugin_name="astrbot_plugin_comfy_runner",
-    )
-
-    async def invoke():
-        with bind_request_context(plugin_req):
-            return await handler()
-
-    response = asyncio.run(invoke())
-    return response.status_code, json.loads(response.body.decode("utf-8"))
+def save_lora_metadata(plugin, items: list[dict]) -> tuple[int, dict]:
+    """经由 /loras 入口写入全局 LoRA 元数据。"""
+    return call_web_api(plugin, "POST", LORAS_ROUTE, payload={"items": items})
 
 
 def test_inspect_summary_and_on_demand_lora_query(tmp_path, monkeypatch):
@@ -208,12 +178,18 @@ def test_inspect_summary_and_on_demand_lora_query(tmp_path, monkeypatch):
         monkeypatch,
         [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
     )
-    plugin.loras.upsert(
-        "anima/si_arknights_1600.safetensors",
-        description="明日方舟终末地角色 Si",
-        trigger_words=["siendfield", "si (arknights: endfield)"],
-        default_strength=0.85,
+    status, _ = save_lora_metadata(
+        plugin,
+        [
+            {
+                "name": "anima/si_arknights_1600.safetensors",
+                "description": "明日方舟终末地角色 Si",
+                "trigger_words": ["siendfield", "si (arknights: endfield)"],
+                "default_strength": 0.85,
+            }
+        ],
     )
+    assert status == 200
     event = FakeEvent(sender="9", group="2")
 
     server.object_info_status = 500
@@ -273,10 +249,16 @@ def test_execute_rgthree_default_clear_replace_and_validation(tmp_path, monkeypa
         monkeypatch,
         [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
     )
-    plugin.loras.upsert(
-        "anima/si_arknights_1600.safetensors",
-        default_strength=0.8,
+    status, _ = save_lora_metadata(
+        plugin,
+        [
+            {
+                "name": "anima/si_arknights_1600.safetensors",
+                "default_strength": 0.8,
+            }
+        ],
     )
+    assert status == 200
     event = FakeEvent(sender="9", group="2")
 
     server.object_info_status = 500
@@ -416,25 +398,27 @@ def test_web_api_loras_list_save_and_clear(tmp_path, monkeypatch):
         [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
     )
 
-    status, body = call_web(
+    status, body = save_lora_metadata(
         plugin,
-        "POST",
-        LORAS_ROUTE,
-        {
-            "items": [
-                {
-                    "name": "anima/si_arknights_1600.safetensors",
-                    "description": "角色 Si",
-                    "trigger_words": ["siendfield"],
-                    "default_strength": 0.9,
-                }
-            ]
-        },
+        [
+            {
+                "name": "anima/si_arknights_1600.safetensors",
+                "description": "角色 Si",
+                "trigger_words": ["siendfield"],
+                "default_strength": 0.9,
+            },
+            {
+                "name": "orphan/old.safetensors",
+                "description": "孤立记录",
+                "trigger_words": [],
+                "default_strength": None,
+            },
+        ],
     )
     assert status == 200
-    assert body["saved"] == 1
+    assert body["saved"] == 2
 
-    status, listed = call_web(plugin, "GET", LORAS_ROUTE)
+    status, listed = call_web_api(plugin, "GET", LORAS_ROUTE)
     assert status == 200
     assert listed["remote_available"] is True
     by_name = {item["name"]: item for item in listed["items"]}
@@ -442,21 +426,63 @@ def test_web_api_loras_list_save_and_clear(tmp_path, monkeypatch):
     assert by_name["anima/si_arknights_1600.safetensors"]["trigger_words"] == [
         "siendfield"
     ]
+    assert by_name["orphan/old.safetensors"]["exists_remote"] is False
 
-    status, _ = call_web(
+    status, _ = save_lora_metadata(
         plugin,
-        "POST",
-        LORAS_ROUTE,
-        {
-            "items": [
-                {
-                    "name": "anima/si_arknights_1600.safetensors",
-                    "description": "",
-                    "trigger_words": [],
-                    "default_strength": None,
-                }
-            ]
-        },
+        [
+            {
+                "name": "orphan/old.safetensors",
+                "description": "",
+                "trigger_words": [],
+                "default_strength": None,
+            }
+        ],
     )
     assert status == 200
-    assert plugin.loras.list_all() == {}
+    status, after_clear = call_web_api(plugin, "GET", LORAS_ROUTE)
+    assert status == 200
+    assert all(
+        item["name"] != "orphan/old.safetensors" for item in after_clear["items"]
+    )
+
+
+def test_interactive_run_rejects_broken_lora_target(tmp_path, monkeypatch):
+    """手动 /comfy run 在工作流 LoRA 节点被破坏时应直接拒绝，不进入收集。"""
+    plugin, _, _ = setup_plugin(
+        tmp_path,
+        monkeypatch,
+        [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
+    )
+    broken = {k: v for k, v in RGTHREE_WORKFLOW.items() if k != "2"}
+    workflow_path = tmp_path / "plugin_data" / "workflow" / "anima.json"
+    workflow_path.write_text(json.dumps(broken), encoding="utf-8")
+
+    event = FakeEvent(text="/comfy run anima_t2i", sender="9", group="2")
+    outputs = collect(plugin.cmd_comfy_run(event))
+    assert len(outputs) == 1
+    assert "❌" in outputs[0][1]
+    assert "节点 2" in outputs[0][1]
+
+
+def test_inspect_lora_query_uses_short_object_info_timeout(tmp_path, monkeypatch):
+    """按需查询远端 LoRA 应使用短超时，而非继承生图执行超时。"""
+    from astrbot_plugin_comfy_runner.comfy_runner.core import loras as loras_mod
+
+    monkeypatch.setattr(loras_mod, "OBJECT_INFO_TIMEOUT_SECONDS", 0.05, raising=False)
+    plugin, _, server = setup_plugin(
+        tmp_path,
+        monkeypatch,
+        [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
+    )
+    server.object_info_delay = 0.25
+    event = FakeEvent(sender="9", group="2")
+
+    reply = run_tool(
+        plugin,
+        "comfy_inspect",
+        event,
+        workflow="anima_t2i",
+        lora_query="*",
+    )
+    assert "超时" in reply

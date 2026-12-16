@@ -15,6 +15,7 @@ import aiohttp
 
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_POLL_INTERVAL = 1.0
+OBJECT_INFO_TIMEOUT_SECONDS = 4.0
 
 
 class ComfyError(RuntimeError):
@@ -52,6 +53,24 @@ class ArtifactRef:
     filename: str
     subfolder: str
     type: str
+
+
+def is_link_value(value: Any) -> bool:
+    """判断一个节点输入值是不是指向其他节点输出的连线。
+
+    Args:
+        value: 工作流节点里的输入值。
+
+    Returns:
+        形如 ``[节点 ID, 输出序号]`` 时返回 True。
+    """
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], str)
+        and isinstance(value[1], int)
+        and not isinstance(value[1], bool)
+    )
 
 
 def normalize_address(address: str) -> str:

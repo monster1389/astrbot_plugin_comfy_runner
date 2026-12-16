@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any
 
 from astrbot.api import logger
 
-from ..infra.sqlite import LoraMetadata
+from ..infra.comfy import OBJECT_INFO_TIMEOUT_SECONDS, ComfyError, is_link_value
+from ..infra.sqlite import LoraMetadata, LoraStore
 
 RGTHREE_POWER_LORA = "Power Lora Loader (rgthree)"
 LORA_LOADER_MODEL_ONLY = "LoraLoaderModelOnly"
@@ -37,11 +39,6 @@ class LoraMapping:
     node: str
     allow: tuple[str, ...] = ()
 
-    @property
-    def target(self) -> str:
-        """挂载点目标节点的显示写法。"""
-        return self.node
-
 
 @dataclass(frozen=True, slots=True)
 class LoraSpec:
@@ -50,6 +47,228 @@ class LoraSpec:
     name: str
     strength: float
     strength_clip: float | None = None
+
+
+def slot_summary(mapping: LoraMapping, node: dict[str, Any]) -> dict[str, Any]:
+    """构造单个 LoRA 挂载点的静态摘要视图。
+
+    Args:
+        mapping: LoRA 挂载点映射。
+        node: 目标工作流节点字典。
+
+    Returns:
+        含说明、是否支持 CLIP 强度及工作流原值 LoRA 列表的字典。
+    """
+    return {
+        "description": mapping.description,
+        "supports_clip": supports_clip(node),
+        "default": read_default_loras(node),
+    }
+
+
+class LoraCatalog:
+    """统一管理远端 LoRA 拉取、全局元数据读写、按需查询与执行期解析。"""
+
+    def __init__(
+        self,
+        fetch_object_info: Callable[[str], Awaitable[dict[str, Any]]],
+        store: LoraStore,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """记录远端节点查询回调与本地元数据存储。
+
+        Args:
+            fetch_object_info: 按节点类名查询 ComfyUI 节点定义的异步回调。
+            store: 全局 LoRA 元数据存储。
+            timeout: 可选单次查询超时秒数；缺省使用模块默认短超时。
+        """
+        self._fetch_object_info = fetch_object_info
+        self.store = store
+        self._timeout = timeout
+
+    async def remote_names(self) -> list[str]:
+        """按短超时实时读取 ComfyUI 远端可用的 LoRA 文件名列表。
+
+        Returns:
+            去重后的 LoRA 相对路径列表。
+
+        Raises:
+            ComfyError: 远端查询失败或超过短超时。
+        """
+        timeout = (
+            OBJECT_INFO_TIMEOUT_SECONDS if self._timeout is None else self._timeout
+        )
+        try:
+            definition = await asyncio.wait_for(
+                self._fetch_object_info(LORA_LOADER),
+                timeout=timeout,
+            )
+        except TimeoutError as exc:
+            raise ComfyError("拉取远端 LoRA 列表超时") from exc
+        return extract_remote_loras(definition)
+
+    async def list_with_metadata(self) -> dict[str, Any]:
+        """读取远端 LoRA 列表并合并本地全局元数据（远端失败时降级展示本地记录）。
+
+        Returns:
+            含 ``remote_available``、``remote_error`` 与合并后 ``items`` 的字典。
+        """
+        stored = self.store.list_all()
+        remote_names: list[str] = []
+        remote_available = True
+        remote_error = ""
+        try:
+            remote_names = await self.remote_names()
+        except ComfyError as exc:
+            remote_available = False
+            remote_error = str(exc) or "拉取远端 LoRA 列表超时"
+
+        remote_set = set(remote_names)
+        ordered_names = list(remote_names)
+        for name in sorted(stored):
+            if name not in remote_set:
+                ordered_names.append(name)
+
+        items: list[dict[str, Any]] = []
+        for name in ordered_names:
+            meta = stored.get(name)
+            items.append(
+                {
+                    "name": name,
+                    "exists_remote": name in remote_set,
+                    "description": meta.description if meta is not None else "",
+                    "trigger_words": (
+                        list(meta.trigger_words) if meta is not None else []
+                    ),
+                    "default_strength": (
+                        meta.default_strength if meta is not None else None
+                    ),
+                }
+            )
+        return {
+            "remote_available": remote_available,
+            "remote_error": remote_error,
+            "items": items,
+        }
+
+    def save_metadata(self, raw_items: Any) -> int:
+        """校验并批量保存或清理全局 LoRA 元数据。
+
+        Args:
+            raw_items: 前端提交的 LoRA 条目列表。
+
+        Returns:
+            本次处理的条目数。
+
+        Raises:
+            ValueError: 顶层结构或任一条目字段不合法。
+        """
+        if not isinstance(raw_items, list):
+            raise ValueError("字段 items 必须是数组")
+        entries: list[tuple[Any, Any, Any, Any]] = []
+        for index, item in enumerate(raw_items, start=1):
+            if not isinstance(item, dict):
+                raise ValueError(f"第 {index} 条 LoRA 必须是对象")
+            entries.append(
+                (
+                    item.get("name"),
+                    item.get("description", ""),
+                    item.get("trigger_words", []),
+                    item.get("default_strength"),
+                )
+            )
+        self.store.upsert_many(entries)
+        return len(entries)
+
+    async def inspect_slots(
+        self,
+        workflow_name: str,
+        loras: Mapping[str, LoraMapping],
+        graph: dict[str, Any],
+        *,
+        query: str | None = None,
+        slot: str | None = None,
+    ) -> dict[str, Any]:
+        """按需查询工作流挂载点的可用 LoRA 与全局元数据。
+
+        Args:
+            workflow_name: 工作流名称。
+            loras: 工具契约声明的 LoRA 映射。
+            graph: 已校验的工作流图。
+            query: 搜索关键词，为空时等价于 ``*``。
+            slot: 可选单个挂载点名称。
+
+        Returns:
+            面向模型的按需查询结果字典。
+
+        Raises:
+            ValueError: 未声明挂载点或指定挂载点不存在。
+            ComfyError: 拉取远端 LoRA 列表失败或超时。
+        """
+        if not loras:
+            raise ValueError(f"工作流 {workflow_name} 未声明任何 LoRA 挂载点")
+        if slot is not None:
+            if slot not in loras:
+                available = ", ".join(sorted(loras))
+                raise ValueError(f"未知的 LoRA 挂载点 {slot!r}，可选: {available}")
+            target_slots = [slot]
+        else:
+            target_slots = sorted(loras)
+
+        query_text = query if query is not None else "*"
+        remote_names = await self.remote_names()
+        metadata_map = self.store.list_all()
+        slots_view = {
+            slot_name: {
+                **slot_summary(loras[slot_name], graph[loras[slot_name].node]),
+                **query_slot_loras(
+                    remote_names,
+                    metadata_map,
+                    loras[slot_name].allow,
+                    query_text,
+                ),
+            }
+            for slot_name in target_slots
+        }
+        return {
+            "workflow": workflow_name,
+            "query": query_text.strip() or "*",
+            "loras": slots_view,
+        }
+
+    async def resolve_for_execution(
+        self,
+        loras: Mapping[str, LoraMapping],
+        graph: dict[str, Any],
+        raw_loras: Any,
+    ) -> dict[str, list[LoraSpec]]:
+        """在执行提交前按需拉取远端列表并解析全部 LoRA 配置。
+
+        Args:
+            loras: 工具契约声明的 LoRA 映射。
+            graph: 已校验的工作流图。
+            raw_loras: 调用方传入的 ``loras`` 参数。
+
+        Returns:
+            按挂载点名称索引的已校验 LoRA 列表。
+
+        Raises:
+            ValueError: 挂载点、LoRA 名称或强度非法。
+            ComfyError: 拉取远端 LoRA 列表失败或超时。
+        """
+        remote_names: list[str] | None = None
+        metadata_map: dict[str, LoraMetadata] = {}
+        if has_non_empty_lora_items(raw_loras):
+            remote_names = await self.remote_names()
+            metadata_map = self.store.list_all()
+        return resolve_lora_selections(
+            loras,
+            graph,
+            raw_loras,
+            remote_names,
+            metadata_map,
+        )
 
 
 def supports_clip(node: dict[str, Any]) -> bool:
@@ -119,12 +338,12 @@ def lora_target_errors(
             )
             continue
         if class_type in (LORA_LOADER, LORA_LOADER_MODEL_ONLY):
-            if not _is_link(inputs.get("model")):
+            if not is_link_value(inputs.get("model")):
                 errors.append(
                     f"{label}: LoRA 映射 {mapping.name} 的节点 {mapping.node} "
                     "缺少上游 model 连线"
                 )
-            if class_type == LORA_LOADER and not _is_link(inputs.get("clip")):
+            if class_type == LORA_LOADER and not is_link_value(inputs.get("clip")):
                 errors.append(
                     f"{label}: LoRA 映射 {mapping.name} 的节点 {mapping.node} "
                     "缺少上游 clip 连线"
@@ -253,22 +472,6 @@ def is_lora_allowed(name: str, allow: tuple[str, ...]) -> bool:
     return False
 
 
-def filter_allowed_loras(
-    remote_names: Sequence[str],
-    allow: tuple[str, ...],
-) -> list[str]:
-    """按挂载点允许规则过滤远端 LoRA 列表。
-
-    Args:
-        remote_names: ComfyUI 返回的全部 LoRA 名称。
-        allow: 允许规则列表。
-
-    Returns:
-        通过过滤的 LoRA 名称列表。
-    """
-    return [name for name in remote_names if is_lora_allowed(name, allow)]
-
-
 def query_slot_loras(
     remote_names: Sequence[str],
     metadata_map: Mapping[str, LoraMetadata],
@@ -286,7 +489,7 @@ def query_slot_loras(
     Returns:
         包含总数、命中项与是否精简的结构化字典。
     """
-    allowed = filter_allowed_loras(remote_names, allow)
+    allowed = [name for name in remote_names if is_lora_allowed(name, allow)]
     cleaned_query = query.strip()
     tokens = (
         []
@@ -587,16 +790,6 @@ def _next_clone_id(graph: dict[str, Any], base_id: str, index: int) -> str:
         suffix += 1
         candidate = f"{base_id}__lora_{suffix}"
     return candidate
-
-
-def _is_link(value: Any) -> bool:
-    return (
-        isinstance(value, list)
-        and len(value) == 2
-        and isinstance(value[0], str)
-        and isinstance(value[1], int)
-        and not isinstance(value[1], bool)
-    )
 
 
 def _normalize_path(value: str) -> str:

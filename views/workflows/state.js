@@ -34,7 +34,7 @@ const LOADER_FIELD_HINTS = {
   LoadAudio: { audio: "audio" },
 };
 
-const REMOTE_TYPE_MAP = {
+export const REMOTE_TYPE_MAP = {
   INT: "integer",
   FLOAT: "number",
   BOOLEAN: "boolean",
@@ -396,6 +396,65 @@ export function collectLocalDraftIssues(draft, nodes) {
     }
   }
 
+  const loraKeys = new Set();
+  const loraNodes = new Set();
+  for (const [index, row] of (draft.loras ?? []).entries()) {
+    const key = String(row.key ?? "").trim();
+    const label = key ? `LoRA 映射「${key}」` : `第 ${index + 1} 个 LoRA 映射`;
+    if (!key) {
+      issues.push({
+        message: `第 ${index + 1} 个 LoRA 映射未填写挂载点名`,
+        target: { kind: "lora", index, field: "key" },
+      });
+    } else if (!TOOL_NAME_PATTERN.test(key)) {
+      issues.push({
+        message: `${label} 名称不合法，需以小写字母开头且仅含小写字母、数字和下划线`,
+        target: { kind: "lora", index, field: "key" },
+      });
+    } else if (loraKeys.has(key)) {
+      issues.push({
+        message: `LoRA 挂载点名「${key}」重复`,
+        target: { kind: "lora", index, field: "key" },
+      });
+    } else {
+      loraKeys.add(key);
+    }
+
+    if (!String(row.description ?? "").trim()) {
+      issues.push({
+        message: `${label} 缺少用途说明`,
+        target: { kind: "lora", index, field: "description" },
+      });
+    }
+
+    const nodeId = String(row.node ?? "").trim();
+    if (!nodeId) {
+      issues.push({
+        message: `${label} 尚未选择目标节点`,
+        target: { kind: "lora", index, field: "node" },
+      });
+    } else if (loraNodes.has(nodeId)) {
+      issues.push({
+        message: `${label} 与其他挂载点重复绑定了节点 ${nodeId}`,
+        target: { kind: "lora", index, field: "node" },
+      });
+    } else {
+      loraNodes.add(nodeId);
+      const targetNode = nodeMap.get(nodeId);
+      if (nodeMap.size > 0 && !targetNode) {
+        issues.push({
+          message: `${label} 映射的节点 ${nodeId} 在工作流中不存在`,
+          target: { kind: "lora", index, field: "node" },
+        });
+      } else if (targetNode && !targetNode.lora_supported) {
+        issues.push({
+          message: `${label} 目标节点 ${nodeId} 不是受支持的 LoRA 加载器`,
+          target: { kind: "lora", index, field: "node" },
+        });
+      }
+    }
+  }
+
   return issues;
 }
 
@@ -462,6 +521,13 @@ export function buildInspectPreview(draft) {
       node: String(o.node ?? "").trim(),
       field: String(o.field ?? "").trim(),
     })),
+    loras: (draft?.loras ?? [])
+      .map((row) => ({
+        key: String(row.key ?? "").trim(),
+        description: String(row.description ?? "").trim(),
+        node: String(row.node ?? "").trim(),
+      }))
+      .filter((row) => row.key),
   };
 }
 
@@ -733,6 +799,28 @@ function assignLimit(spec, name, raw) {
 }
 
 
+export function newInputRow() {
+  return {
+    key: "",
+    type: DEFAULT_INPUT_TYPE,
+    description: "",
+    visible: true,
+    required: false,
+    node: "",
+    field: "",
+    enumText: "",
+    minLength: "",
+    maxLength: "",
+    minimum: "",
+    maximum: "",
+    valueTemplate: "",
+  };
+}
+
+export function newOutputRow() {
+  return { key: "", type: DEFAULT_OUTPUT_TYPE, node: "", field: "images" };
+}
+
 export function newLoraRow(nodeId = "") {
   return {
     key: "",
@@ -740,6 +828,91 @@ export function newLoraRow(nodeId = "") {
     node: String(nodeId ?? ""),
     allowText: "",
   };
+}
+
+export function mergeValidationItems(localIssues, errors) {
+  const items = [];
+  const seen = new Set();
+  for (const issue of localIssues ?? []) {
+    if (!seen.has(issue.message)) {
+      seen.add(issue.message);
+      items.push({ message: issue.message, target: issue.target, source: "本地" });
+    }
+  }
+  for (const msg of errors ?? []) {
+    if (!seen.has(msg)) {
+      seen.add(msg);
+      items.push({ message: msg, target: inferTargetFromMessage(msg), source: "校验" });
+    }
+  }
+  return items;
+}
+
+function inferTargetFromMessage(message) {
+  const paramMatch = /参数\s+([a-z0-9_]+)/.exec(message);
+  if (paramMatch) return { kind: "inputKey", key: paramMatch[1] };
+  const outputMatch = /输出\s+([a-z0-9_]+)/.exec(message);
+  if (outputMatch) return { kind: "outputKey", key: outputMatch[1] };
+  const loraMatch = /LoRA\s*映射\s+([a-z0-9_]+)/.exec(message);
+  if (loraMatch) return { kind: "loraKey", key: loraMatch[1] };
+  return null;
+}
+
+export function parseLorasModalItems(items) {
+  return (items ?? []).map((item) => ({
+    name: String(item.name ?? ""),
+    existsRemote: Boolean(item.exists_remote),
+    description: String(item.description ?? ""),
+    triggerText: Array.isArray(item.trigger_words)
+      ? item.trigger_words.join(", ")
+      : "",
+    strengthText:
+      item.default_strength === null || item.default_strength === undefined
+        ? ""
+        : String(item.default_strength),
+  }));
+}
+
+export function filterLorasModalItems(items, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  return (Array.isArray(items) ? items : [])
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => {
+      if (!q) return true;
+      return [item.name, item.description, item.triggerText]
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
+}
+
+export function serializeLorasModalItems(items) {
+  const payloadItems = [];
+  for (const item of items ?? []) {
+    const strengthRaw = String(item.strengthText ?? "").trim();
+    let defaultStrength = null;
+    if (strengthRaw !== "") {
+      const parsed = Number(strengthRaw);
+      if (!Number.isFinite(parsed)) {
+        return {
+          error: `LoRA ${item.name} 的推荐强度必须是有效数字`,
+          items: null,
+        };
+      }
+      defaultStrength = parsed;
+    }
+    const triggerWords = String(item.triggerText ?? "")
+      .split(/[\n,]+/)
+      .map((word) => word.trim())
+      .filter(Boolean);
+    payloadItems.push({
+      name: item.name,
+      description: String(item.description ?? "").trim(),
+      trigger_words: triggerWords,
+      default_strength: defaultStrength,
+    });
+  }
+  return { error: "", items: payloadItems };
 }
 
 function loraRows(loras) {
