@@ -44,6 +44,7 @@ const SAVE_ROUTE = "workflow/contract";
 const PREVIEW_ROUTE = "workflow/preview";
 const DELETE_ROUTE = "workflow/delete";
 const LORAS_ROUTE = "loras";
+const LORAS_DELETE_ROUTE = "loras/delete";
 
 const STRUCTURAL_INPUT_FIELDS = new Set(["type", "node", "field", "visible"]);
 const EMPTY_WORKSPACE_HTML = document.getElementById("workspace")?.innerHTML ?? "";
@@ -81,6 +82,8 @@ const state = {
     loaded: false,
     loading: false,
     saving: false,
+    deleting: false,
+    confirmDelete: null,
     remoteAvailable: true,
     remoteError: "",
     error: "",
@@ -112,6 +115,7 @@ const elements = {
   uploadInput: document.getElementById("upload-input"),
   importButton: document.getElementById("btn-import"),
   checkRemoteButton: document.getElementById("btn-check-remote"),
+  loraCleanMissingButton: document.getElementById("btn-lora-clean-missing"),
   loraRefreshButton: document.getElementById("btn-lora-refresh"),
   loraSaveButton: document.getElementById("btn-lora-save"),
   loraSearchInput: document.getElementById("lora-search-input"),
@@ -187,8 +191,18 @@ function syncDirtyState() {
 function syncLorasDirtyState() {
   const dirty = isLorasDirty();
   elements.navLorasDirty.hidden = !dirty;
-  elements.loraSaveButton.disabled = !dirty || state.loras.loading || state.loras.saving;
+  elements.loraSaveButton.disabled =
+    !dirty || state.loras.loading || state.loras.saving || state.loras.deleting;
   elements.loraSaveButton.textContent = state.loras.saving ? "保存中..." : "保存更改";
+
+  const missingCount = state.loras.remoteAvailable
+    ? state.loras.items.filter((i) => !i.existsRemote).length
+    : 0;
+  elements.loraCleanMissingButton.hidden =
+    !state.loras.loaded || !state.loras.remoteAvailable || missingCount === 0;
+  elements.loraCleanMissingButton.disabled =
+    state.loras.loading || state.loras.saving || state.loras.deleting;
+  elements.loraCleanMissingButton.textContent = `清理远端缺失 (${missingCount})`;
 
   const selected = state.loras.items.find((i) => i.name === state.loras.selectedName);
   const baseline = selected ? state.loras.baselineMap.get(selected.name) : undefined;
@@ -197,6 +211,18 @@ function syncLorasDirtyState() {
   if (itemBadge) itemBadge.hidden = !itemDirty;
   const resetBtn = document.getElementById("btn-lora-reset-item");
   if (resetBtn) resetBtn.disabled = !itemDirty;
+  const deleteBtn = document.getElementById("btn-lora-delete-item");
+  if (deleteBtn && selected) {
+    const canDelete =
+      !state.loras.remoteAvailable ||
+      !selected.existsRemote ||
+      Boolean(
+        selected.description.trim() ||
+          selected.triggerText.trim() ||
+          selected.strengthText.trim(),
+      );
+    deleteBtn.disabled = !canDelete || state.loras.deleting;
+  }
 
   renderLorasSidebar();
 }
@@ -215,7 +241,7 @@ function switchMainView(view) {
   elements.viewLoras.hidden = isWorkflows;
 
   if (!isWorkflows && !state.loras.loaded && !state.loras.loading) {
-    loadLorasCatalog();
+    loadLorasCatalog({ remote: false });
   } else if (!isWorkflows) {
     renderLorasView();
   }
@@ -275,6 +301,7 @@ function renderLorasSidebar() {
   elements.loraStatusFilters.innerHTML = renderLoraFilters(
     state.loras.items,
     state.loras.statusFilter,
+    state.loras.remoteAvailable,
   );
   elements.loraList.innerHTML = renderLoraList(state.loras);
 }
@@ -332,11 +359,13 @@ async function loadWorkflows(options = {}) {
 
 async function selectWorkflow(stem, options = {}) {
   if (!stem) return;
-  state.uiState.remoteStatus = "loading";
-  const params = { stem, remote: "true" };
+  const remote = Boolean(options.remote);
+  state.uiState.remoteStatus = remote ? "loading" : "idle";
+  const params = { stem };
+  if (remote) params.remote = "true";
   if (options.refresh) params.refresh = "true";
   const detail = await bridge.apiGet(DETAIL_ROUTE, params);
-  state.uiState.remoteStatus = "done";
+  state.uiState.remoteStatus = remote ? "done" : "idle";
   applyDetail(detail, { resetUi: true });
 }
 
@@ -492,12 +521,16 @@ async function deleteSelection() {
   );
 }
 
-async function loadLorasCatalog() {
+async function loadLorasCatalog(options = {}) {
+  const remote = Boolean(options.remote);
   state.loras.loading = true;
   state.loras.error = "";
+  state.loras.confirmDelete = null;
   renderLorasView();
   try {
-    const data = await bridge.apiGet(LORAS_ROUTE);
+    const data = await bridge.apiGet(LORAS_ROUTE, {
+      remote: remote ? "true" : "false",
+    });
     const items = parseLoraCatalogItems(data.items);
     state.loras.loaded = true;
     state.loras.loading = false;
@@ -555,6 +588,62 @@ function resetSelectedLoraItem() {
   item.triggerText = parsed.triggerText ?? "";
   item.strengthText = parsed.strengthText ?? "";
   renderLorasView();
+}
+
+async function confirmDeleteLoras() {
+  const pending = state.loras.confirmDelete;
+  if (!pending || state.loras.deleting) return;
+  const names =
+    pending.mode === "missing"
+      ? pending.names
+      : pending.name
+        ? [pending.name]
+        : [];
+  if (names.length === 0) return;
+
+  state.loras.deleting = true;
+  state.loras.error = "";
+  renderLorasView();
+  try {
+    await bridge.apiPost(LORAS_DELETE_ROUTE, { names });
+    const targetSet = new Set(names);
+    const nextItems = [];
+    for (const entry of state.loras.items) {
+      if (!targetSet.has(entry.name)) {
+        nextItems.push(entry);
+        continue;
+      }
+      if (!state.loras.remoteAvailable || !entry.existsRemote) {
+        state.loras.baselineMap.delete(entry.name);
+        continue;
+      }
+      entry.description = "";
+      entry.triggerText = "";
+      entry.strengthText = "";
+      state.loras.baselineMap.set(entry.name, loraItemSnapshot(entry));
+      nextItems.push(entry);
+    }
+    state.loras.items = nextItems;
+    state.loras.baselineSnapshot = lorasSnapshot(nextItems);
+    if (!nextItems.some((entry) => entry.name === state.loras.selectedName)) {
+      state.loras.selectedName = nextItems[0]?.name ?? null;
+    }
+    state.loras.confirmDelete = null;
+    state.loras.deleting = false;
+    renderLorasView();
+    if (pending.mode === "missing") {
+      showToast(`已清理 ${names.length} 条远端缺失的 LoRA 元数据`, "ok");
+    } else if (pending.existsRemote) {
+      showToast(`已清空 ${pending.name} 的元数据`, "ok");
+    } else {
+      showToast(`已删除 ${pending.name} 的悬空记录`, "ok");
+    }
+  } catch (err) {
+    state.loras.deleting = false;
+    state.loras.error = err instanceof Error ? err.message : "删除 LoRA 元数据失败";
+    renderLorasView();
+    showError(err);
+  }
 }
 
 async function runTask(task, options = {}) {
@@ -973,6 +1062,18 @@ function handleWorkspaceClick(event) {
     renderWorkspace();
     return;
   }
+  if (action === "open-delete-workflow") {
+    state.uiState.moreMenuOpen = false;
+    if (state.detail?.has_workflow && state.detail?.has_contract) {
+      state.uiState.confirmDelete = "choose";
+    } else if (state.detail?.has_workflow) {
+      state.uiState.confirmDelete = "all";
+    } else if (state.detail?.has_contract) {
+      state.uiState.confirmDelete = "contract";
+    }
+    renderWorkspace();
+    return;
+  }
   if (action === "delete-contract") {
     state.uiState.moreMenuOpen = false;
     state.uiState.confirmDelete = "contract";
@@ -1218,8 +1319,29 @@ function handleLoraWorkspaceInput(event) {
 function handleLoraWorkspaceClick(event) {
   const actionEl = event.target.closest("[data-lora-action]");
   if (!actionEl) return;
-  if (actionEl.dataset.loraAction === "reset-item") {
+  const action = actionEl.dataset.loraAction;
+  if (action === "reset-item") {
     resetSelectedLoraItem();
+    return;
+  }
+  if (action === "delete-item") {
+    const item = state.loras.items.find((entry) => entry.name === state.loras.selectedName);
+    if (!item) return;
+    state.loras.confirmDelete = {
+      mode: "single",
+      name: item.name,
+      existsRemote: item.existsRemote,
+    };
+    renderLorasView();
+    return;
+  }
+  if (action === "confirm-lora-delete") {
+    confirmDeleteLoras();
+    return;
+  }
+  if (action === "cancel-lora-delete") {
+    state.loras.confirmDelete = null;
+    renderLorasView();
   }
 }
 
@@ -1322,8 +1444,18 @@ function bindEvents() {
     runTask(checkAllRemote);
   });
 
+  elements.loraCleanMissingButton.addEventListener("click", () => {
+    if (!state.loras.remoteAvailable) return;
+    const missingNames = state.loras.items
+      .filter((item) => !item.existsRemote)
+      .map((item) => item.name);
+    if (missingNames.length === 0) return;
+    state.loras.confirmDelete = { mode: "missing", names: missingNames };
+    renderLorasView();
+  });
+
   elements.loraRefreshButton.addEventListener("click", () => {
-    loadLorasCatalog();
+    loadLorasCatalog({ remote: true });
   });
 
   elements.loraSaveButton.addEventListener("click", () => {

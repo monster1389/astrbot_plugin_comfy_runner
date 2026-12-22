@@ -25,7 +25,6 @@ SUPPORTED_LORA_CLASSES = frozenset(
         LORA_LOADER,
     }
 )
-LORA_QUERY_DETAIL_LIMIT = 30
 _RGTHREE_SLOT_RE = re.compile(r"^lora_(\d+)$")
 _ALLOWED_SPEC_KEYS = frozenset({"name", "strength", "strength_clip"})
 
@@ -108,21 +107,26 @@ class LoraCatalog:
             raise ComfyError("拉取远端 LoRA 列表超时") from exc
         return extract_remote_loras(definition)
 
-    async def list_with_metadata(self) -> dict[str, Any]:
-        """读取远端 LoRA 列表并合并本地全局元数据（远端失败时降级展示本地记录）。
+    async def list_with_metadata(self, *, remote: bool = True) -> dict[str, Any]:
+        """读取本地全局元数据，并按需拉取远端 LoRA 列表合并展示。
+
+        Args:
+            remote: 是否连接 ComfyUI 拉取远端 LoRA 列表；为 False 时仅返回本地记录。
 
         Returns:
             含 ``remote_available``、``remote_error`` 与合并后 ``items`` 的字典。
         """
         stored = self.store.list_all()
         remote_names: list[str] = []
-        remote_available = True
+        remote_available = False
         remote_error = ""
-        try:
-            remote_names = await self.remote_names()
-        except ComfyError as exc:
-            remote_available = False
-            remote_error = str(exc) or "拉取远端 LoRA 列表超时"
+        if remote:
+            try:
+                remote_names = await self.remote_names()
+                remote_available = True
+            except ComfyError as exc:
+                remote_available = False
+                remote_error = str(exc) or "拉取远端 LoRA 列表超时"
 
         remote_set = set(remote_names)
         ordered_names = list(remote_names)
@@ -139,7 +143,7 @@ class LoraCatalog:
                     "exists_remote": name in remote_set,
                     "description": meta.description if meta is not None else "",
                     "trigger_words": (
-                        list(meta.trigger_words) if meta is not None else []
+                        meta.trigger_words if meta is not None else ""
                     ),
                     "default_strength": (
                         meta.default_strength if meta is not None else None
@@ -174,67 +178,128 @@ class LoraCatalog:
                 (
                     item.get("name"),
                     item.get("description", ""),
-                    item.get("trigger_words", []),
+                    item.get("trigger_words", ""),
                     item.get("default_strength"),
                 )
             )
         self.store.upsert_many(entries)
         return len(entries)
 
-    async def inspect_slots(
+    def delete_metadata(self, raw_names: Any) -> int:
+        """校验并批量删除全局 LoRA 元数据记录。
+
+        Args:
+            raw_names: 前端提交的待删除 LoRA 名称列表。
+
+        Returns:
+            实际删除的记录条数。
+
+        Raises:
+            ValueError: 参数不是非空字符串数组或包含空名称。
+        """
+        if not isinstance(raw_names, list) or not raw_names:
+            raise ValueError("字段 names 必须是非空字符串数组")
+        return self.store.delete_many(raw_names)
+
+    async def slot_catalog_views(
+        self,
+        loras: Mapping[str, LoraMapping],
+        graph: dict[str, Any],
+    ) -> dict[str, dict[str, Any]]:
+        """为工作流各 LoRA 挂载点生成含可用清单（不含触发词）的摘要视图。
+
+        Args:
+            loras: 工具契约声明的 LoRA 映射。
+            graph: 已校验的工作流图。
+
+        Returns:
+            按挂载点名称索引的摘要字典，每项附带 ``available`` 清单。
+
+        Raises:
+            ComfyError: 拉取远端 LoRA 列表失败或超时。
+        """
+        remote_names = await self.remote_names()
+        metadata_map = self.store.list_all()
+        views: dict[str, dict[str, Any]] = {}
+        for slot_name in sorted(loras):
+            mapping = loras[slot_name]
+            available: list[dict[str, Any]] = []
+            for name in remote_names:
+                if not is_lora_allowed(name, mapping.allow):
+                    continue
+                entry: dict[str, Any] = {"name": name}
+                meta = metadata_map.get(name)
+                if meta is not None and meta.description:
+                    entry["description"] = meta.description
+                available.append(entry)
+            views[slot_name] = {
+                **slot_summary(mapping, graph[mapping.node]),
+                "available": available,
+            }
+        return views
+
+    async def inspect_lora_details(
         self,
         workflow_name: str,
         loras: Mapping[str, LoraMapping],
-        graph: dict[str, Any],
-        *,
-        query: str | None = None,
-        slot: str | None = None,
+        names: Sequence[str],
     ) -> dict[str, Any]:
-        """按需查询工作流挂载点的可用 LoRA 与全局元数据。
+        """按 LoRA 名称批量查询该工作流允许的 LoRA 触发词与推荐强度。
 
         Args:
             workflow_name: 工作流名称。
             loras: 工具契约声明的 LoRA 映射。
-            graph: 已校验的工作流图。
-            query: 搜索关键词，为空时等价于 ``*``。
-            slot: 可选单个挂载点名称。
+            names: 待查询的 LoRA 完整名称列表。
 
         Returns:
-            面向模型的按需查询结果字典。
+            含工作流名称与批量 LoRA 详情列表的字典。
 
         Raises:
-            ValueError: 未声明挂载点或指定挂载点不存在。
+            ValueError: 未声明挂载点、名称列表非法或包含不在允许范围/远端的 LoRA。
             ComfyError: 拉取远端 LoRA 列表失败或超时。
         """
         if not loras:
             raise ValueError(f"工作流 {workflow_name} 未声明任何 LoRA 挂载点")
-        if slot is not None:
-            if slot not in loras:
-                available = ", ".join(sorted(loras))
-                raise ValueError(f"未知的 LoRA 挂载点 {slot!r}，可选: {available}")
-            target_slots = [slot]
-        else:
-            target_slots = sorted(loras)
+        cleaned_names: list[str] = []
+        seen: set[str] = set()
+        for index, raw_name in enumerate(names, start=1):
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValueError(f"lora_names 第 {index} 项必须是非空字符串")
+            trimmed = raw_name.strip()
+            if trimmed not in seen:
+                seen.add(trimmed)
+                cleaned_names.append(trimmed)
+        if not cleaned_names:
+            raise ValueError("参数 lora_names 必须是非空字符串数组")
 
-        query_text = query if query is not None else "*"
         remote_names = await self.remote_names()
+        remote_set = set(remote_names)
         metadata_map = self.store.list_all()
-        slots_view = {
-            slot_name: {
-                **slot_summary(loras[slot_name], graph[loras[slot_name].node]),
-                **query_slot_loras(
-                    remote_names,
-                    metadata_map,
-                    loras[slot_name].allow,
-                    query_text,
-                ),
-            }
-            for slot_name in target_slots
-        }
+
+        items: list[dict[str, Any]] = []
+        for name in cleaned_names:
+            if not any(
+                is_lora_allowed(name, mapping.allow) for mapping in loras.values()
+            ):
+                raise ValueError(
+                    f"LoRA {name!r} 不在工作流 {workflow_name} 的允许范围内"
+                )
+            if name not in remote_set:
+                raise ValueError(f"ComfyUI 远端不存在 LoRA {name!r}")
+            meta = metadata_map.get(name)
+            entry: dict[str, Any] = {"name": name}
+            if meta is not None:
+                if meta.description:
+                    entry["description"] = meta.description
+                if meta.trigger_words:
+                    entry["trigger_words"] = meta.trigger_words
+                if meta.default_strength is not None:
+                    entry["default_strength"] = meta.default_strength
+            items.append(entry)
+
         return {
             "workflow": workflow_name,
-            "query": query_text.strip() or "*",
-            "loras": slots_view,
+            "loras": items,
         }
 
     async def resolve_for_execution(
@@ -470,64 +535,6 @@ def is_lora_allowed(name: str, allow: tuple[str, ...]) -> bool:
         if normalized == norm_pattern or fnmatchcase(normalized, norm_pattern):
             return True
     return False
-
-
-def query_slot_loras(
-    remote_names: Sequence[str],
-    metadata_map: Mapping[str, LoraMetadata],
-    allow: tuple[str, ...],
-    query: str,
-) -> dict[str, Any]:
-    """按关键词筛选单个挂载点可用的 LoRA 并拼接全局元数据。
-
-    Args:
-        remote_names: ComfyUI 实时返回的全部 LoRA 名称。
-        metadata_map: 全局 LoRA 元数据映射。
-        allow: 该挂载点的允许规则。
-        query: 搜索关键词，为空或 ``*`` 时列出全部允许项。
-
-    Returns:
-        包含总数、命中项与是否精简的结构化字典。
-    """
-    allowed = [name for name in remote_names if is_lora_allowed(name, allow)]
-    cleaned_query = query.strip()
-    tokens = (
-        []
-        if cleaned_query in ("", "*")
-        else [token.lower() for token in cleaned_query.split() if token]
-    )
-
-    matched: list[tuple[str, LoraMetadata | None]] = []
-    for name in allowed:
-        meta = metadata_map.get(name)
-        if _matches_query(name, meta, tokens):
-            matched.append((name, meta))
-
-    compact = len(matched) > LORA_QUERY_DETAIL_LIMIT
-    items: list[dict[str, Any]] = []
-    for name, meta in matched:
-        entry: dict[str, Any] = {"name": name}
-        if meta is not None and meta.description:
-            entry["description"] = meta.description
-        if not compact and meta is not None:
-            if meta.trigger_words:
-                entry["trigger_words"] = list(meta.trigger_words)
-            if meta.default_strength is not None:
-                entry["default_strength"] = meta.default_strength
-        items.append(entry)
-
-    result: dict[str, Any] = {
-        "total_allowed": len(allowed),
-        "matched": len(matched),
-        "items": items,
-    }
-    if compact:
-        result["detail_omitted"] = True
-        result["hint"] = (
-            f"命中超过 {LORA_QUERY_DETAIL_LIMIT} 条，已省略触发词与推荐强度；"
-            "请缩小 lora_query 关键词查看详情"
-        )
-    return result
 
 
 def resolve_lora_selections(
@@ -794,22 +801,6 @@ def _next_clone_id(graph: dict[str, Any], base_id: str, index: int) -> str:
 
 def _normalize_path(value: str) -> str:
     return value.replace("\\", "/")
-
-
-def _matches_query(
-    name: str,
-    meta: LoraMetadata | None,
-    tokens: Sequence[str],
-) -> bool:
-    if not tokens:
-        return True
-    parts = [name.lower()]
-    if meta is not None:
-        if meta.description:
-            parts.append(meta.description.lower())
-        parts.extend(word.lower() for word in meta.trigger_words)
-    haystack = " ".join(parts)
-    return all(token in haystack for token in tokens)
 
 
 def _parse_number(value: Any, label: str) -> float:

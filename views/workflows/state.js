@@ -1040,9 +1040,12 @@ export function parseLoraCatalogItems(items) {
     name: String(item.name ?? ""),
     existsRemote: Boolean(item.exists_remote),
     description: String(item.description ?? ""),
-    triggerText: Array.isArray(item.trigger_words)
-      ? item.trigger_words.join(", ")
-      : "",
+    triggerText:
+      typeof item.trigger_words === "string"
+        ? item.trigger_words
+        : Array.isArray(item.trigger_words)
+          ? item.trigger_words.join(", ")
+          : "",
     strengthText:
       item.default_strength === null || item.default_strength === undefined
         ? ""
@@ -1068,12 +1071,19 @@ export function loraItemSnapshot(item) {
   });
 }
 
-export function filterLoraItems(items, query, statusFilter = "all") {
+export function filterLoraItems(
+  items,
+  query,
+  statusFilter = "all",
+  remoteAvailable = true,
+) {
   const q = String(query ?? "").trim().toLowerCase();
   return (Array.isArray(items) ? items : []).filter((item) => {
     if (statusFilter === "configured" && !isLoraConfigured(item)) return false;
     if (statusFilter === "unconfigured" && isLoraConfigured(item)) return false;
-    if (statusFilter === "missing" && item.existsRemote) return false;
+    if (statusFilter === "missing" && (!remoteAvailable || item.existsRemote)) {
+      return false;
+    }
     if (!q) return true;
     return [item.name, item.description, item.triggerText]
       .join(" ")
@@ -1098,9 +1108,9 @@ export function serializeLoraCatalogItems(items) {
       defaultStrength = parsed;
     }
     const triggerWords = String(item.triggerText ?? "")
-      .split(/[\n,]+/)
-      .map((word) => word.trim())
-      .filter(Boolean);
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .trim();
     payloadItems.push({
       name: item.name,
       description: String(item.description ?? "").trim(),

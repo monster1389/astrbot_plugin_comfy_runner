@@ -419,20 +419,16 @@ def test_wait_interrupts_when_follow_up_arrives(tmp_path, monkeypatch):
     event = FakeEvent(sender="9", group="2")
     event.unified_msg_origin = "tg:wait:1"
 
-    runner = SimpleNamespace(
-        run_context=SimpleNamespace(context=SimpleNamespace(event=event)),
-        request_stop=lambda: None,
-        follow_up=lambda message_text: SimpleNamespace(
-            resolved=asyncio.Event(),
-            consumed=False,
-        ),
-    )
-    follow_up.register_active_runner(event.unified_msg_origin, runner)
-
     follow_up_event = FakeEvent("先停一下", sender="9", group="2")
     follow_up_event.unified_msg_origin = event.unified_msg_origin
 
     async def run_interrupt_case():
+        capture = None
+        loop = asyncio.get_running_loop()
+        turn = SimpleNamespace(
+            id="turn-1",
+            steer=lambda _agent_input: loop.create_future(),
+        )
         try:
             await tool_of(plugin, "comfy_execute").handler(
                 event,
@@ -447,14 +443,15 @@ def test_wait_interrupts_when_follow_up_arrives(tmp_path, monkeypatch):
                 )
             )
             await asyncio.sleep(0.05)
-            capture = follow_up.try_capture_follow_up(follow_up_event)
-            payload = json.loads(await asyncio.wait_for(wait_task, timeout=2.0))
-            if capture is not None:
-                capture.monitor_task.cancel()
-                await asyncio.gather(capture.monitor_task, return_exceptions=True)
-            return payload
+            capture = follow_up.try_capture_follow_up(follow_up_event, turn)
+            return json.loads(await asyncio.wait_for(wait_task, timeout=2.0))
         finally:
-            follow_up.unregister_active_runner(event.unified_msg_origin, runner)
+            if capture is not None:
+                await follow_up.finalize_follow_up_capture(
+                    capture,
+                    activated=False,
+                    consumed_marked=False,
+                )
             await plugin.terminate()
 
     result = asyncio.run(run_interrupt_case())

@@ -13,6 +13,7 @@ from helpers import (
 )
 
 LORAS_ROUTE = "/astrbot_plugin_comfy_runner/loras"
+LORAS_DELETE_ROUTE = "/astrbot_plugin_comfy_runner/loras/delete"
 
 RGTHREE_WORKFLOW = {
     "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "anima.safetensors"}},
@@ -171,75 +172,92 @@ def save_lora_metadata(plugin, items: list[dict]) -> tuple[int, dict]:
     return call_web_api(plugin, "POST", LORAS_ROUTE, payload={"items": items})
 
 
-def test_inspect_summary_and_on_demand_lora_query(tmp_path, monkeypatch):
-    """常规 inspect 不拉远端且只吐摘要；带 lora_query 时实时过滤并合并触发词。"""
-    plugin, _, server = setup_plugin(
+def test_inspect_lists_available_loras_and_fetches_details_in_batch(
+    tmp_path,
+    monkeypatch,
+):
+    """Inspect 顺手带出不含触发词的可用清单；传 lora_names 时批量返回多行触发词。"""
+    plugin, _, _ = setup_plugin(
         tmp_path,
         monkeypatch,
         [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
     )
+    multiline_triggers = "Default: siendfield, green hair\n\nAlt: si_alt, white dress"
     status, _ = save_lora_metadata(
         plugin,
         [
             {
                 "name": "anima/si_arknights_1600.safetensors",
                 "description": "明日方舟终末地角色 Si",
-                "trigger_words": ["siendfield", "si (arknights: endfield)"],
+                "trigger_words": multiline_triggers,
                 "default_strength": 0.85,
-            }
+            },
+            {
+                "name": "anima/style_default.safetensors",
+                "description": "默认照片画风",
+                "trigger_words": "@anifr",
+                "default_strength": 0.9,
+            },
         ],
     )
     assert status == 200
     event = FakeEvent(sender="9", group="2")
 
-    server.object_info_status = 500
     summary = json.loads(run_tool(plugin, "comfy_inspect", event, workflow="anima_t2i"))
-    assert summary["loras"]["main"]["supports_clip"] is False
-    assert summary["loras"]["main"]["default"] == [
+    slot = summary["loras"]["main"]
+    assert slot["supports_clip"] is False
+    assert slot["default"] == [
         {"name": "anima/style_default.safetensors", "strength": 0.9}
     ]
-
-    server.object_info_status = 200
-    all_view = json.loads(
-        run_tool(
-            plugin,
-            "comfy_inspect",
-            event,
-            workflow="anima_t2i",
-            lora_query="*",
-        )
-    )
-    slot = all_view["loras"]["main"]
-    names = [item["name"] for item in slot["items"]]
-    assert names == [
-        "anima/si_arknights_1600.safetensors",
-        "anima/style_default.safetensors",
+    assert slot["available"] == [
+        {
+            "name": "anima/si_arknights_1600.safetensors",
+            "description": "明日方舟终末地角色 Si",
+        },
+        {
+            "name": "anima/style_default.safetensors",
+            "description": "默认照片画风",
+        },
     ]
-    assert "flux/other.safetensors" not in names
+    for item in slot["available"]:
+        assert "trigger_words" not in item
+        assert "default_strength" not in item
 
-    searched = json.loads(
+    details = json.loads(
         run_tool(
             plugin,
             "comfy_inspect",
             event,
             workflow="anima_t2i",
-            lora_query="siendfield",
-            lora_slot="main",
+            lora_names=[
+                "anima/si_arknights_1600.safetensors",
+                "anima/style_default.safetensors",
+            ],
         )
     )
-    items = searched["loras"]["main"]["items"]
-    assert len(items) == 1
-    assert items[0]["trigger_words"] == ["siendfield", "si (arknights: endfield)"]
-    assert items[0]["default_strength"] == 0.85
+    assert details["loras"] == [
+        {
+            "name": "anima/si_arknights_1600.safetensors",
+            "description": "明日方舟终末地角色 Si",
+            "trigger_words": multiline_triggers,
+            "default_strength": 0.85,
+        },
+        {
+            "name": "anima/style_default.safetensors",
+            "description": "默认照片画风",
+            "trigger_words": "@anifr",
+            "default_strength": 0.9,
+        },
+    ]
 
-    bad_slot = run_tool(
+    disallowed = run_tool(
         plugin,
         "comfy_inspect",
         event,
         workflow="anima_t2i",
-        lora_slot="unknown",
+        lora_names=["flux/other.safetensors"],
     )
-    assert "未知的 LoRA 挂载点" in bad_slot
+    assert "不在工作流 anima_t2i 的允许范围内" in disallowed
 
 
 def test_execute_rgthree_default_clear_replace_and_validation(tmp_path, monkeypatch):
@@ -390,27 +408,33 @@ def test_execute_chain_loader_bypass_and_multi_clone(tmp_path, monkeypatch):
 
 
 
-def test_web_api_loras_list_save_and_clear(tmp_path, monkeypatch):
-    """Web API 支持读取远端与本地元数据、批量保存及三字段清空删除。"""
+def test_web_api_loras_multiline_triggers_legacy_compat_and_delete(
+    tmp_path,
+    monkeypatch,
+):
+    """Web API 保留多行触发词、兼容读取旧数组格式，并支持批量删除元数据。"""
+    import sqlite3
+
     plugin, _, _ = setup_plugin(
         tmp_path,
         monkeypatch,
         [("anima", RGTHREE_WORKFLOW, RGTHREE_CONTRACT)],
     )
 
+    multiline = "Uniform: marian, blue hat\nQueen: marian_queen, black crown"
     status, body = save_lora_metadata(
         plugin,
         [
             {
                 "name": "anima/si_arknights_1600.safetensors",
                 "description": "角色 Si",
-                "trigger_words": ["siendfield"],
+                "trigger_words": multiline,
                 "default_strength": 0.9,
             },
             {
                 "name": "orphan/old.safetensors",
                 "description": "孤立记录",
-                "trigger_words": [],
+                "trigger_words": "",
                 "default_strength": None,
             },
         ],
@@ -418,33 +442,54 @@ def test_web_api_loras_list_save_and_clear(tmp_path, monkeypatch):
     assert status == 200
     assert body["saved"] == 2
 
+    db_path = tmp_path / "plugin_data" / "tasks.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO lora_metadata ("
+            "name, description, trigger_words_json, default_strength, updated_at"
+            ") VALUES (?, ?, ?, ?, ?)",
+            (
+                "orphan/legacy.safetensors",
+                "旧格式",
+                json.dumps(["tag1", "tag2"]),
+                None,
+                1.0,
+            ),
+        )
+
+    status, local_only = call_web_api(
+        plugin,
+        "GET",
+        LORAS_ROUTE,
+        query={"remote": "false"},
+    )
+    assert status == 200
+    assert local_only["remote_available"] is False
+    assert local_only["remote_error"] == ""
+    assert len(local_only["items"]) == 3
+
     status, listed = call_web_api(plugin, "GET", LORAS_ROUTE)
     assert status == 200
     assert listed["remote_available"] is True
     by_name = {item["name"]: item for item in listed["items"]}
-    assert by_name["anima/si_arknights_1600.safetensors"]["description"] == "角色 Si"
-    assert by_name["anima/si_arknights_1600.safetensors"]["trigger_words"] == [
-        "siendfield"
-    ]
+    assert by_name["anima/si_arknights_1600.safetensors"]["trigger_words"] == multiline
+    assert by_name["orphan/legacy.safetensors"]["trigger_words"] == "tag1, tag2"
     assert by_name["orphan/old.safetensors"]["exists_remote"] is False
 
-    status, _ = save_lora_metadata(
+    status, deleted = call_web_api(
         plugin,
-        [
-            {
-                "name": "orphan/old.safetensors",
-                "description": "",
-                "trigger_words": [],
-                "default_strength": None,
-            }
-        ],
+        "POST",
+        LORAS_DELETE_ROUTE,
+        payload={"names": ["orphan/old.safetensors", "orphan/legacy.safetensors"]},
     )
     assert status == 200
-    status, after_clear = call_web_api(plugin, "GET", LORAS_ROUTE)
+    assert deleted["deleted"] == 2
+
+    status, after_delete = call_web_api(plugin, "GET", LORAS_ROUTE)
     assert status == 200
-    assert all(
-        item["name"] != "orphan/old.safetensors" for item in after_clear["items"]
-    )
+    remaining = {item["name"] for item in after_delete["items"]}
+    assert "orphan/old.safetensors" not in remaining
+    assert "orphan/legacy.safetensors" not in remaining
 
 
 def test_interactive_run_rejects_broken_lora_target(tmp_path, monkeypatch):
@@ -483,6 +528,5 @@ def test_inspect_lora_query_uses_short_object_info_timeout(tmp_path, monkeypatch
         "comfy_inspect",
         event,
         workflow="anima_t2i",
-        lora_query="*",
     )
     assert "超时" in reply

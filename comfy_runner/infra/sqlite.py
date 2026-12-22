@@ -404,7 +404,7 @@ class LoraMetadata:
 
     name: str
     description: str = ""
-    trigger_words: tuple[str, ...] = ()
+    trigger_words: str = ""
     default_strength: float | None = None
     updated_at: float = 0.0
 
@@ -446,7 +446,7 @@ class LoraStore:
         Raises:
             ValueError: 任一条目的名称为空、字段类型不符或推荐强度非法。
         """
-        prepared: list[tuple[str, str, tuple[str, ...], float | None]] = []
+        prepared: list[tuple[str, str, str, float | None]] = []
         for index, (name, description, trigger_words, default_strength) in enumerate(
             items,
             start=1,
@@ -483,11 +483,44 @@ class LoraStore:
                     (
                         cleaned_name,
                         cleaned_desc,
-                        json.dumps(list(cleaned_words), ensure_ascii=False),
+                        json.dumps(cleaned_words, ensure_ascii=False),
                         strength,
                         now,
                     ),
                 )
+
+    def delete_many(self, names: Sequence[str]) -> int:
+        """在单个事务内按名称批量删除 LoRA 元数据记录。
+
+        Args:
+            names: 待删除的 LoRA 名称序列。
+
+        Returns:
+            实际删除的记录条数。
+
+        Raises:
+            ValueError: 任一名称为空或不是字符串。
+        """
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for index, name in enumerate(names, start=1):
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"第 {index} 条缺少有效的 LoRA 名称")
+            trimmed = name.strip()
+            if trimmed not in seen:
+                seen.add(trimmed)
+                cleaned.append(trimmed)
+        if not cleaned:
+            return 0
+        deleted = 0
+        with closing(_connect_sqlite(self.db_path)) as conn, conn:
+            for trimmed in cleaned:
+                cursor = conn.execute(
+                    "DELETE FROM lora_metadata WHERE name = ?",
+                    (trimmed,),
+                )
+                deleted += cursor.rowcount
+        return deleted
 
     def _init_db(self) -> None:
         with closing(_connect_sqlite(self.db_path)) as conn, conn:
@@ -517,21 +550,13 @@ def _clean_lora_fields(
     default_strength: Any,
     *,
     index: int,
-) -> tuple[str, tuple[str, ...], float | None]:
+) -> tuple[str, str, float | None]:
     if not isinstance(description, str):
         raise ValueError(f"第 {index} 条 description 必须是字符串")
-    if not isinstance(trigger_words, (list, tuple)) or not all(
-        isinstance(word, str) for word in trigger_words
-    ):
-        raise ValueError(f"第 {index} 条 trigger_words 必须是字符串数组")
+    if not isinstance(trigger_words, str):
+        raise ValueError(f"第 {index} 条 trigger_words 必须是字符串")
     cleaned_desc = description.strip()
-    cleaned_words: list[str] = []
-    seen: set[str] = set()
-    for word in trigger_words:
-        text = word.strip()
-        if text and text not in seen:
-            seen.add(text)
-            cleaned_words.append(text)
+    cleaned_words = trigger_words.replace("\r\n", "\n").replace("\r", "\n").strip()
     strength: float | None = None
     if default_strength is not None and default_strength != "":
         if isinstance(default_strength, bool) or not isinstance(
@@ -541,16 +566,17 @@ def _clean_lora_fields(
         strength = float(default_strength)
         if not math.isfinite(strength):
             raise ValueError(f"第 {index} 条 default_strength 必须是有限数字")
-    return cleaned_desc, tuple(cleaned_words), strength
+    return cleaned_desc, cleaned_words, strength
 
 
 def _row_to_lora_metadata(row: sqlite3.Row) -> LoraMetadata:
     raw_words = json.loads(str(row["trigger_words_json"]))
-    words = (
-        tuple(str(item) for item in raw_words)
-        if isinstance(raw_words, list)
-        else ()
-    )
+    if isinstance(raw_words, str):
+        words = raw_words
+    elif isinstance(raw_words, list):
+        words = ", ".join(str(item) for item in raw_words if str(item).strip())
+    else:
+        words = ""
     raw_strength = row["default_strength"]
     return LoraMetadata(
         name=str(row["name"]),

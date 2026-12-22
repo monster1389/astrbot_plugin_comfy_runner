@@ -196,13 +196,13 @@ export function renderValidationStripHtml(state) {
  * @param {string} activeFilter 当前筛选键。
  * @returns {string} 筛选按钮 HTML。
  */
-export function renderLoraFilters(items, activeFilter) {
+export function renderLoraFilters(items, activeFilter, remoteAvailable = false) {
   const list = Array.isArray(items) ? items : [];
   const counts = {
     all: list.length,
     configured: list.filter((item) => isLoraConfigured(item)).length,
     unconfigured: list.filter((item) => !isLoraConfigured(item)).length,
-    missing: list.filter((item) => !item.existsRemote).length,
+    missing: remoteAvailable ? list.filter((item) => !item.existsRemote).length : 0,
   };
   return LORA_STATUS_FILTERS.map(([key, label]) => {
     const active = key === activeFilter ? " is-active" : "";
@@ -225,7 +225,12 @@ export function renderLoraList(loraState) {
   if (loraState.loading) {
     return `<div class="list-empty">正在读取远端 LoRA 列表...</div>`;
   }
-  const matched = filterLoraItems(loraState.items, loraState.query, loraState.statusFilter);
+  const matched = filterLoraItems(
+    loraState.items,
+    loraState.query,
+    loraState.statusFilter,
+    loraState.remoteAvailable,
+  );
   if (matched.length === 0) {
     return `<div class="list-empty">没有匹配的 LoRA</div>`;
   }
@@ -235,12 +240,13 @@ export function renderLoraList(loraState) {
       const baseline = loraState.baselineMap?.get(item.name);
       const isItemDirty = baseline !== undefined && loraItemSnapshot(item) !== baseline;
       const configured = isLoraConfigured(item);
-      const dotClass = !item.existsRemote
+      const isMissing = loraState.remoteAvailable && !item.existsRemote;
+      const dotClass = isMissing
         ? "status-dot-warn"
         : configured
           ? "status-dot-ok"
           : "status-dot-muted";
-      const dotTitle = !item.existsRemote
+      const dotTitle = isMissing
         ? "远端不存在"
         : configured
           ? "已配置元数据"
@@ -250,9 +256,9 @@ export function renderLoraList(loraState) {
       const dirtyDot = isItemDirty
         ? `<span class="dirty-dot" title="有未保存更改"></span>`
         : "";
-      const missingTag = item.existsRemote
-        ? ""
-        : `<span class="badge badge-warn">远端缺失</span>`;
+      const missingTag = isMissing
+        ? `<span class="badge badge-warn">远端缺失</span>`
+        : "";
       return [
         `<button type="button" class="workflow-item${active}" data-lora-name="${escapeHtml(item.name)}">`,
         `<span class="workflow-item-top">`,
@@ -291,9 +297,11 @@ export function renderLoraWorkspace(loraState) {
   const errBar = loraState.error
     ? `<div class="validation-strip"><span class="validation-summary">${ICONS.alert}<span>${escapeHtml(loraState.error)}</span></span></div>`
     : "";
+  const deleteBanner = renderLoraDeleteBanner(loraState);
   const item = (loraState.items ?? []).find((entry) => entry.name === loraState.selectedName);
   if (!item) {
     return [
+      deleteBanner,
       notice,
       errBar,
       `<div class="empty-state">`,
@@ -308,9 +316,15 @@ export function renderLoraWorkspace(loraState) {
   const baseline = loraState.baselineMap?.get(item.name);
   const itemDirty = baseline !== undefined && loraItemSnapshot(item) !== baseline;
   const baseName = item.name.split(/[\\/]/).pop() || item.name;
-  const remoteBadge = item.existsRemote
-    ? `<span class="badge badge-ok">远端可用</span>`
-    : `<span class="badge badge-warn">远端不存在</span>`;
+  const remoteBadge = loraState.remoteAvailable
+    ? item.existsRemote
+      ? `<span class="badge badge-ok">远端可用</span>`
+      : `<span class="badge badge-warn">远端不存在</span>`
+    : `<span class="badge">仅本地记录</span>`;
+  const canDelete =
+    !loraState.remoteAvailable || !item.existsRemote || isLoraConfigured(item);
+  const deleteLabel =
+    loraState.remoteAvailable && item.existsRemote ? "清空元数据" : "删除记录";
 
   return [
     `<div class="ws-header">`,
@@ -321,8 +335,10 @@ export function renderLoraWorkspace(loraState) {
     `</div>`,
     `<div class="ws-header-actions">`,
     `<button type="button" id="btn-lora-reset-item" class="btn btn-sm" data-lora-action="reset-item"${itemDirty ? "" : " disabled"}>还原当前</button>`,
+    `<button type="button" id="btn-lora-delete-item" class="btn btn-sm btn-danger-ghost" data-lora-action="delete-item"${canDelete ? "" : " disabled"}>${ICONS.trash}<span>${deleteLabel}</span></button>`,
     `</div>`,
     `</div>`,
+    deleteBanner,
     notice,
     errBar,
     `<div class="lora-detail-wrap">`,
@@ -336,8 +352,8 @@ export function renderLoraWorkspace(loraState) {
     `<textarea id="lora-detail-description" class="textarea-lg" rows="4" data-lora-detail-field="description" placeholder="说明该 LoRA 的风格、角色特征、底模适配或使用建议...">${escapeHtml(item.description)}</textarea>`,
     `</div>`,
     `<div class="field-row">`,
-    `<label for="lora-detail-triggers">触发词（逗号或换行分隔）</label>`,
-    `<textarea id="lora-detail-triggers" class="textarea-lg" rows="4" data-lora-detail-field="triggerText" placeholder="例如 siendfield, 1girl, silver hair">${escapeHtml(item.triggerText)}</textarea>`,
+    `<label for="lora-detail-triggers">触发词（保留换行，可按服装或用途分组）</label>`,
+    `<textarea id="lora-detail-triggers" class="textarea-lg" rows="6" data-lora-detail-field="triggerText" placeholder="例如按服装分组换行：&#10;Default: raprhd, red eyes, ...&#10;Red Flavor: raprfl, ponytail, ...">${escapeHtml(item.triggerText)}</textarea>`,
     `</div>`,
     `<div class="field-row">`,
     `<label for="lora-detail-strength">推荐强度</label>`,
@@ -521,6 +537,7 @@ function renderWorkspaceHeader(detail, draft, state) {
     remoteBtn,
     `<button type="button" id="btn-revert" class="btn btn-sm" data-action="revert-draft"${state.isDirty ? "" : " disabled"}>还原</button>`,
     `<button type="button" class="btn btn-sm btn-primary" data-action="save-contract" title="保存工具契约 (Ctrl+S / Cmd+S)">保存契约</button>`,
+    `<button type="button" class="btn btn-sm btn-danger-ghost" data-action="open-delete-workflow"${detail.has_workflow || detail.has_contract ? "" : " disabled"}>${ICONS.trash}<span>删除</span></button>`,
     `<div class="dropdown-wrap">`,
     `<button type="button" class="btn btn-sm icon-only-btn" data-action="toggle-more-menu" aria-label="更多操作" title="更多操作">${ICONS.more}</button>`,
     `<div class="dropdown-menu"${menuOpen}>`,
@@ -556,10 +573,63 @@ function renderRemoteStatusButton(detail, state) {
   return `<button type="button" class="remote-status-btn is-ok" data-action="check-remote" title="远端节点已核对，点击重新拉取">${ICONS.refresh}<span>远端已核对</span></button>`;
 }
 
+function renderLoraDeleteBanner(loraState) {
+  const pending = loraState.confirmDelete;
+  if (!pending) return "";
+  if (pending.mode === "missing") {
+    const count = Array.isArray(pending.names) ? pending.names.length : 0;
+    if (count === 0) return "";
+    return [
+      `<div class="inline-confirm">`,
+      `<span class="inline-confirm-text">${ICONS.alert}<span>确认清理全部 ${count} 条远端缺失的 LoRA 元数据？此操作会立即从数据库移除这些悬空记录。</span></span>`,
+      `<span class="inline-confirm-actions">`,
+      `<button type="button" class="btn btn-sm btn-danger" data-lora-action="confirm-lora-delete"${loraState.deleting ? " disabled" : ""}>${loraState.deleting ? "清理中..." : "确认清理"}</button>`,
+      `<button type="button" class="btn btn-sm" data-lora-action="cancel-lora-delete"${loraState.deleting ? " disabled" : ""}>取消</button>`,
+      `</span>`,
+      `</div>`,
+    ].join("");
+  }
+  if (pending.mode === "single" && pending.name) {
+    const isClear = loraState.remoteAvailable && pending.existsRemote;
+    const hint = isClear
+      ? `确认清空 ${pending.name} 的本地说明、触发词与推荐强度？不会影响 ComfyUI 服务端文件。`
+      : loraState.remoteAvailable
+        ? `确认从数据库删除远端缺失的 ${pending.name} 元数据记录？此操作不可撤销。`
+        : `确认删除 ${pending.name} 的本地元数据记录？不会影响 ComfyUI 服务端文件。`;
+    const btnText = isClear ? "确认清空" : "确认删除";
+    return [
+      `<div class="inline-confirm">`,
+      `<span class="inline-confirm-text">${ICONS.alert}<span>${escapeHtml(hint)}</span></span>`,
+      `<span class="inline-confirm-actions">`,
+      `<button type="button" class="btn btn-sm btn-danger" data-lora-action="confirm-lora-delete"${loraState.deleting ? " disabled" : ""}>${loraState.deleting ? "处理中..." : btnText}</button>`,
+      `<button type="button" class="btn btn-sm" data-lora-action="cancel-lora-delete"${loraState.deleting ? " disabled" : ""}>取消</button>`,
+      `</span>`,
+      `</div>`,
+    ].join("");
+  }
+  return "";
+}
+
 function renderDeleteBanner(detail, state) {
+  if (state.confirmDelete === "choose") {
+    return [
+      `<div class="inline-confirm">`,
+      `<span class="inline-confirm-text">${ICONS.alert}<span>选择删除范围：仅删工具契约会保留 .json 以便日后重配；连同工作流删除后需重新导入。</span></span>`,
+      `<span class="inline-confirm-actions">`,
+      detail.has_contract
+        ? `<button type="button" class="btn btn-sm btn-danger-ghost" data-action="delete-contract">仅删除工具契约</button>`
+        : "",
+      detail.has_workflow
+        ? `<button type="button" class="btn btn-sm btn-danger" data-action="delete-workflow">删除工作流与契约</button>`
+        : "",
+      `<button type="button" class="btn btn-sm" data-action="cancel-delete">取消</button>`,
+      `</span>`,
+      `</div>`,
+    ].join("");
+  }
   if (state.confirmDelete === "contract" && detail.has_contract) {
     return renderInlineConfirm(
-      "确认删除工具契约（.tool.json）？工作流文件会保留，但该工作流将无法被模型或 /comfy run 调用。",
+      "确认删除工具契约（.tool.json）？工作流文件会保留，可随时重新编辑并保存契约。",
     );
   }
   if (state.confirmDelete === "all" && detail.has_workflow) {

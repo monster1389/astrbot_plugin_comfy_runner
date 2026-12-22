@@ -320,44 +320,44 @@ class WorkflowRunner:
         self,
         event: AstrMessageEvent,
         workflow: str,
-        lora_query: str | None = None,
-        lora_slot: str | None = None,
+        lora_names: list[str] | None = None,
     ) -> dict[str, Any]:
-        """返回一个工作流对模型公开的契约，或按关键词查询可用 LoRA 与触发词。
+        """返回工作流契约与可用 LoRA 清单，或按名称批量查询 LoRA 触发词。
 
         Args:
             event: 触发本次调用的消息事件。
             workflow: 工作流名称。
-            lora_query: 可选 LoRA 搜索关键词；传入时改为按需查询 LoRA 详情。
-            lora_slot: 可选 LoRA 挂载点名称，配合 ``lora_query`` 缩小范围。
+            lora_names: 可选 LoRA 名称列表；传入时改为批量返回触发词与推荐强度。
 
         Returns:
-            契约视图字典或 LoRA 查询结果字典。
+            契约视图字典或批量 LoRA 详情字典。
 
         Raises:
             WorkflowRejected: 准入未通过。
-            ContractError: 工作流、挂载点或查询参数不合法。
+            ContractError: 工作流或 LoRA 参数不合法。
             ComfyError: 拉取远端 LoRA 列表失败。
         """
         self.admit(event)
-        if lora_query is not None and not isinstance(lora_query, str):
-            raise ContractError("参数 lora_query 必须是字符串")
-        if lora_slot is not None and not isinstance(lora_slot, str):
-            raise ContractError("参数 lora_slot 必须是字符串")
+        if lora_names is not None and not isinstance(lora_names, list):
+            raise ContractError("参数 lora_names 必须是字符串数组")
 
         contract = self._contract(workflow)
         graph = load_verified_graph(contract)
 
-        if lora_query is None and lora_slot is None:
-            return contract_view(contract, graph)
+        if lora_names is None:
+            view = contract_view(contract, graph)
+            if contract.loras:
+                view["loras"] = await self.loras.slot_catalog_views(
+                    contract.loras,
+                    graph,
+                )
+            return view
 
         try:
-            return await self.loras.inspect_slots(
+            return await self.loras.inspect_lora_details(
                 contract.name,
                 contract.loras,
-                graph,
-                query=lora_query,
-                slot=lora_slot,
+                lora_names,
             )
         except ValueError as exc:
             raise ContractError(str(exc)) from exc

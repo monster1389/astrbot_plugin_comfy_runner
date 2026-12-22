@@ -100,6 +100,12 @@ class WebController:
                 ["POST"],
                 "保存全局 LoRA 元数据",
             ),
+            (
+                f"{BASE_ROUTE}/loras/delete",
+                self.delete_loras,
+                ["POST"],
+                "批量删除全局 LoRA 元数据",
+            ),
         )
         for route, handler, methods, desc in routes:
             context.register_web_api(route, handler, methods, desc)
@@ -249,12 +255,14 @@ class WebController:
         )
 
     async def list_loras(self) -> JSONResponse:
-        """读取远端 ComfyUI 的实时 LoRA 列表并合并本地全局元数据。
+        """读取本地全局 LoRA 元数据，并按 ``remote`` 参数决定是否拉取远端列表。
 
         Returns:
             包含远端状态与合并后 LoRA 条目的响应。
         """
-        return json_response(await self.loras.list_with_metadata())
+        raw_remote = request.query.get("remote")
+        remote = True if raw_remote is None else _remote_flag(raw_remote)
+        return json_response(await self.loras.list_with_metadata(remote=remote))
 
     async def save_loras(self) -> JSONResponse:
         """批量保存或清理全局 LoRA 元数据。
@@ -270,6 +278,21 @@ class WebController:
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         return json_response({"saved": saved})
+
+    async def delete_loras(self) -> JSONResponse:
+        """按名称批量删除全局 LoRA 元数据记录。
+
+        Returns:
+            实际删除的记录数响应；参数非法时返回 400。
+        """
+        payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        try:
+            deleted = self.loras.delete_metadata(payload.get("names"))
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        return json_response({"deleted": deleted})
 
     def _with_active_tools(self, detail: dict[str, Any]) -> dict[str, Any]:
         return {**detail, "active_tools": self._active_tools()}
