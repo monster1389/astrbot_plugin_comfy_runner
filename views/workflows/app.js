@@ -241,7 +241,7 @@ function switchMainView(view) {
   elements.viewLoras.hidden = isWorkflows;
 
   if (!isWorkflows && !state.loras.loaded && !state.loras.loading) {
-    loadLorasCatalog({ remote: false });
+    loadLorasCatalogThenRemote();
   } else if (!isWorkflows) {
     renderLorasView();
   }
@@ -547,6 +547,13 @@ async function loadLorasCatalog(options = {}) {
     state.loras.loading = false;
     state.loras.error = err instanceof Error ? err.message : "加载 LoRA 元数据失败";
     renderLorasView();
+  }
+}
+
+async function loadLorasCatalogThenRemote() {
+  await loadLorasCatalog({ remote: false });
+  if (state.loras.loaded && !isLorasDirty()) {
+    await loadLorasCatalog({ remote: true });
   }
 }
 
@@ -1610,10 +1617,11 @@ async function start() {
   bindEvents();
   try {
     await loadWorkflows();
+    renderWorkspace({ resetScroll: true });
+    await loadWorkflows({ remote: true });
   } catch (error) {
     showError(error);
   }
-  renderWorkspace({ resetScroll: true });
 }
 
 await start();
