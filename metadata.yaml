@@ -7,3 +7,8 @@ repo: https://github.com/monster1389/astrbot_plugin_comfy_runner
 tags:
   - comfyui
   - 工作流
+views:
+  - name: workflows
+    target: plugin_page
+    title: 工作流与映射规则
+    description: 管理 ComfyUI 工作流与工具契约

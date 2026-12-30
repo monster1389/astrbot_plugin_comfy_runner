@@ -7,7 +7,13 @@ from collections.abc import Callable
 from typing import Any
 
 from astrbot.api.star import Context
-from astrbot.api.web import JSONResponse, error_response, json_response, request
+from astrbot.api.web import (
+    JSONResponse,
+    PluginUploadFile,
+    error_response,
+    json_response,
+    request,
+)
 
 from ..core.loras import LoraCatalog
 from ..core.workflows import (
@@ -153,7 +159,7 @@ class WebController:
             写入后的工作流详情；文件缺失、格式不符或会破坏已启用契约时返回 400。
         """
         upload = (await request.files()).get("file")
-        if upload is None:
+        if not isinstance(upload, PluginUploadFile):
             return error_response("未收到上传的工作流文件", status_code=400)
         filename = upload.filename or ""
         if not filename.endswith(WORKFLOW_SUFFIX):

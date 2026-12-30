@@ -162,24 +162,22 @@ export interface LoraCatalogResponse {
 }
 
 export interface BridgeContext {
+  target?: string;
   isDark?: boolean;
   locale?: string;
-  themeColors?: Record<string, string>;
+  themeColors?: Record<string, string | undefined>;
 }
 
 export interface PluginBridge {
   ready(): Promise<BridgeContext | null | undefined>;
-  apiGet<T>(route: string, params?: Record<string, string>): Promise<T>;
-  apiPost<T>(route: string, body: Record<string, unknown>): Promise<T>;
-  upload<T>(route: string, file: File): Promise<T>;
-  onContext?(handler: (context: BridgeContext | null) => void): () => void;
-  getContext?(): BridgeContext | null;
+  apiGet<T>(endpoint: string, params?: Record<string, string>): Promise<T>;
+  apiPost<T>(endpoint: string, body: Record<string, unknown>): Promise<T>;
+  upload<T>(endpoint: string, file: File): Promise<T>;
 }
 
 declare global {
   interface Window {
     AstrBotPluginView?: PluginBridge;
-    AstrBotPluginPage?: PluginBridge;
   }
 }
 
@@ -193,8 +191,3 @@ export const ROUTES = {
   LORAS: "loras",
   LORAS_DELETE: "loras/delete",
 } as const;
-
-export function resolveBrowserBridge(): PluginBridge | null {
-  if (typeof window === "undefined") return null;
-  return window.AstrBotPluginView ?? window.AstrBotPluginPage ?? null;
-}

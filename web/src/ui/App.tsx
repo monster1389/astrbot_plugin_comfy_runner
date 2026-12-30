@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { RefreshCw, Save, Trash2, Upload } from "lucide-preact";
-import type { PluginBridge } from "../domain/bridge.ts";
 import { LorasStore } from "../domain/loras.ts";
 import { WorkflowsStore } from "../domain/workflows.ts";
 import { LorasView } from "./loras/LorasView.tsx";
 import { Button, Toast } from "./shared/components.tsx";
-import { useStore, useThemeSync } from "./shared/hooks.ts";
+import { useStore } from "./shared/hooks.ts";
 import { WorkflowModals } from "./workflows/WorkflowModals.tsx";
 import { WorkflowSidebar } from "./workflows/WorkflowSidebar.tsx";
 import { WorkflowWorkspace } from "./workflows/WorkflowWorkspace.tsx";
@@ -13,64 +12,15 @@ import { WorkflowWorkspace } from "./workflows/WorkflowWorkspace.tsx";
 type MainView = "workflows" | "loras";
 
 export function App({
-  bridge,
   workflowsStore,
   lorasStore,
 }: {
-  bridge: PluginBridge | null;
-  workflowsStore: WorkflowsStore | null;
-  lorasStore: LorasStore | null;
-}) {
-  useThemeSync(bridge);
-  const [activeView, setActiveView] = useState<MainView>("workflows");
-  const [draggingFile, setDraggingFile] = useState(false);
-  const dragDepthRef = useRef(0);
-
-  if (!bridge || !workflowsStore || !lorasStore) {
-    return (
-      <div class="flex h-full items-center justify-center p-6">
-        <div class="max-w-md rounded-xl border border-[var(--danger-border)] bg-[var(--surface)] p-6 text-center shadow-[var(--shadow-sm)]">
-          <h1 class="text-[15px] font-semibold text-[var(--danger)]">
-            未检测到 AstrBot 插件视图环境
-          </h1>
-          <p class="mt-2 text-[13px] text-[var(--text-secondary)]">
-            请从 AstrBot Dashboard 的插件视图入口打开本页面。
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <ConnectedApp
-      activeView={activeView}
-      setActiveView={setActiveView}
-      draggingFile={draggingFile}
-      setDraggingFile={setDraggingFile}
-      dragDepthRef={dragDepthRef}
-      workflowsStore={workflowsStore}
-      lorasStore={lorasStore}
-    />
-  );
-}
-
-function ConnectedApp({
-  activeView,
-  setActiveView,
-  draggingFile,
-  setDraggingFile,
-  dragDepthRef,
-  workflowsStore,
-  lorasStore,
-}: {
-  activeView: MainView;
-  setActiveView: (view: MainView) => void;
-  draggingFile: boolean;
-  setDraggingFile: (dragging: boolean) => void;
-  dragDepthRef: preact.RefObject<number>;
   workflowsStore: WorkflowsStore;
   lorasStore: LorasStore;
 }) {
+  const [activeView, setActiveView] = useState<MainView>("workflows");
+  const [draggingFile, setDraggingFile] = useState(false);
+  const dragDepthRef = useRef(0);
   const wfState = useStore(workflowsStore);
   const loraState = useStore(lorasStore);
   const wfDirty = workflowsStore.isDirty();

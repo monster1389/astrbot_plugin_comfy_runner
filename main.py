@@ -93,8 +93,7 @@ class ComfyUIPlugin(Star):
             self.reload_contracts,
             self.loras,
         )
-        if hasattr(self.context, "register_web_api"):
-            self.web.register(self.context)
+        self.web.register(self.context)
 
         word_count = sum(len(words) for words in self.access.lexicon.values())
         logger.info(

@@ -19,6 +19,7 @@
 
 ```bash
 scripts/check.sh                    # ruff + 无注释 + 无 emoji + pytest
+cd web && npm run check             # 前端类型检查 + 单测 + 构建（非交互 shell 需先加载 nvm）
 git config core.hooksPath .githooks # 新 clone 后执行一次
 docker restart astrbot              # 改动生效
 ```

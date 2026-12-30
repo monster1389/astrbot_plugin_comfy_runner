@@ -34,7 +34,7 @@
 ### 2. 导入工作流并配置契约
 
 1. 在 ComfyUI 界面开启开发者模式后，使用 **Save (API Format)** 导出工作流 `.json`。
-2. 打开 AstrBot WebUI 中本插件的 **「工作流与工具契约」** 管理页，拖入或点击「导入工作流」上传 `.json`，挑选需要公开的节点字段与输出节点，填写工具名、说明与参数约束并保存。
+2. 打开 AstrBot WebUI 中本插件的 **「工作流与映射规则」** 管理页，拖入或点击「导入工作流」上传 `.json`，挑选需要公开的节点字段与输出节点，填写工具名、说明与参数约束并保存。
    - 也可以直接把配对好的 `<name>.json` 与 `<name>.tool.json` 放入插件数据目录 `data/plugin_data/astrbot_plugin_comfy_runner/workflow/`，随后发送 `/comfy reload` 热刷新。
 
 ### 3. 开始使用

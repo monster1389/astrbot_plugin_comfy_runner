@@ -1,5 +1,4 @@
 import { useEffect, useState } from "preact/hooks";
-import type { BridgeContext, PluginBridge } from "../../domain/bridge.ts";
 
 export interface SubscribableStore<T> {
   getState(): T;
@@ -29,59 +28,6 @@ export function useMediaQuery(query: string): boolean {
     return () => mql.removeEventListener("change", onChange);
   }, [query]);
   return matches;
-}
-
-export function applyTheme(dark: boolean): void {
-  const root = document.documentElement;
-  const theme = dark ? "dark" : "light";
-  root.classList.add("theme-switching");
-  root.setAttribute("data-theme", theme);
-  root.style.setProperty("color-scheme", theme);
-  void root.offsetHeight;
-  requestAnimationFrame(() => root.classList.remove("theme-switching"));
-}
-
-export function useThemeSync(bridge: PluginBridge | null): void {
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const paramTheme = params.get("theme");
-    const mql = window.matchMedia("(prefers-color-scheme: dark)");
-
-    const ctxDark = bridge?.getContext?.()?.isDark;
-    const initDark =
-      typeof ctxDark === "boolean"
-        ? ctxDark
-        : paramTheme === "dark"
-          ? true
-          : paramTheme === "light"
-            ? false
-            : document.documentElement.getAttribute("data-theme") === "dark"
-              ? true
-              : document.documentElement.getAttribute("data-theme") === "light"
-                ? false
-                : mql.matches;
-    applyTheme(initDark);
-
-    const onContext = (ctx: BridgeContext | null) => {
-      if (ctx && typeof ctx.isDark === "boolean") {
-        applyTheme(ctx.isDark);
-      }
-    };
-
-    const unsubBridge = bridge?.onContext ? bridge.onContext(onContext) : undefined;
-    const onMedia = (ev: MediaQueryListEvent) => {
-      const ctx = bridge?.getContext?.();
-      if (ctx && typeof ctx.isDark === "boolean") return;
-      if (paramTheme === "dark" || paramTheme === "light") return;
-      applyTheme(ev.matches);
-    };
-    mql.addEventListener("change", onMedia);
-
-    return () => {
-      unsubBridge?.();
-      mql.removeEventListener("change", onMedia);
-    };
-  }, [bridge]);
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
