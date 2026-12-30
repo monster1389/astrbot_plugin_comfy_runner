@@ -6,7 +6,7 @@ import {
   type ContractDraft,
 } from "../../domain/contract.ts";
 import type { WorkflowStoreState, WorkflowsStore } from "../../domain/workflows.ts";
-import { Badge, Banner, Button } from "../shared/components.tsx";
+import { Badge, Button } from "../shared/components.tsx";
 import { copyToClipboard } from "../shared/hooks.ts";
 
 export function ModelInspectView({
@@ -32,91 +32,85 @@ export function ModelInspectView({
   }
 
   return (
-    <div class="space-y-4">
-      {localPreview.hiddenKeys.length > 0 && (
-        <Banner tone="warn">
-          隐藏参数（不会出现在模型工具契约中，也无法从模型传参）：
-          <code class="ml-1 font-mono-code font-medium">
-            {localPreview.hiddenKeys.join(", ")}
-          </code>
-        </Banner>
-      )}
-
+    <div class="space-y-5">
       <section class="rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)]">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border)] px-5 py-3.5">
           <div class="flex flex-wrap items-center gap-2">
-            <h3 class="text-[13.5px] font-semibold text-[var(--text)]">模型工具签名</h3>
-            {syncedWithServer ? (
-              <Badge tone="success">已与后端模型视图校验一致</Badge>
-            ) : (
-              <Badge tone="muted">本地实时预览</Badge>
-            )}
+            <h3 class="text-[14.5px] font-semibold text-[var(--text)]">模型工具签名</h3>
+            {!syncedWithServer && <Badge tone="muted">本地预览</Badge>}
           </div>
           <Button size="sm" onClick={() => void handleCopySchema()}>
-            <Copy class="w-3.5 h-3.5" />
+            <Copy class="w-4 h-4" />
             <span>复制 Schema</span>
           </Button>
         </div>
 
-        <div class="space-y-4 p-4">
-          <div class="space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <code class="font-mono-code text-[14px] font-semibold text-[var(--text)] break-all">
+        <div class="space-y-5 p-5">
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <code class="font-mono-code text-[15px] font-semibold text-[var(--text)] break-all">
                 {draft.name.trim() || "未命名工具"}
               </code>
               <Badge tone={draft.model_visible ? "success" : "muted"}>
                 {draft.model_visible ? "模型可见" : "仅命令可用"}
               </Badge>
             </div>
-            <p class="text-[13px] text-[var(--text-secondary)]">
-              {draft.description.trim() || "（尚未填写工具描述）"}
+            <p class="text-[14px] text-[var(--text-secondary)]">
+              {draft.description.trim() || "尚未填写工具描述"}
             </p>
           </div>
 
-          <div class="space-y-2">
-            <h4 class="text-[12.5px] font-semibold text-[var(--text-secondary)]">
-              可见参数（{localPreview.visibleRows.length}）
-            </h4>
+          <div class="space-y-2.5">
+            <div class="flex items-center gap-2">
+              <h4 class="text-[13.5px] font-semibold text-[var(--text-secondary)]">
+                可见参数
+              </h4>
+              <span class="text-[13px] text-[var(--muted)] tabular-nums">
+                {localPreview.visibleRows.length}
+              </span>
+            </div>
             {localPreview.visibleRows.length === 0 ? (
-              <div class="rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-5 text-center text-[12.5px] text-[var(--muted)]">
+              <div class="rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-6 text-center text-[13.5px] text-[var(--muted)]">
                 没有对模型可见的输入参数
               </div>
             ) : (
               <div class="overflow-x-auto rounded-lg border border-[var(--border)]">
-                <table class="w-full min-w-[600px] border-collapse text-left text-[12.5px]">
+                <table class="w-full min-w-[600px] border-collapse text-left text-[13.5px]">
                   <thead>
-                    <tr class="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-[11.5px] font-semibold text-[var(--muted)]">
-                      <th class="px-3 py-2">参数名</th>
-                      <th class="px-3 py-2">类型</th>
-                      <th class="px-3 py-2">必填</th>
-                      <th class="px-3 py-2">默认值</th>
-                      <th class="px-3 py-2">约束</th>
-                      <th class="px-3 py-2">模型看到的描述</th>
+                    <tr class="border-b border-[var(--border)] bg-[var(--surface-subtle)] text-[12.5px] font-medium text-[var(--muted)]">
+                      <th class="px-3.5 py-2.5">参数名</th>
+                      <th class="px-3.5 py-2.5">类型</th>
+                      <th class="px-3.5 py-2.5 whitespace-nowrap">必填</th>
+                      <th class="px-3.5 py-2.5">默认值</th>
+                      <th class="px-3.5 py-2.5">约束</th>
+                      <th class="px-3.5 py-2.5">描述</th>
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-[var(--border)]">
                     {localPreview.visibleRows.map((row) => (
                       <tr key={row.key} class="hover:bg-[var(--surface-subtle)]/70">
-                        <td class="px-3 py-2 font-mono-code font-medium text-[var(--text)] whitespace-nowrap">
+                        <td class="px-3.5 py-2.5 font-mono-code font-medium text-[var(--text)] whitespace-nowrap">
                           {row.key}
                         </td>
-                        <td class="px-3 py-2 whitespace-nowrap">
-                          <Badge tone="primary">{row.type}</Badge>
+                        <td class="px-3.5 py-2.5 whitespace-nowrap">
+                          <Badge tone="primary" class="font-mono-code">
+                            {row.type}
+                          </Badge>
                         </td>
-                        <td class="px-3 py-2 whitespace-nowrap">
+                        <td class="px-3.5 py-2.5 whitespace-nowrap">
                           {row.required ? (
-                            <Badge tone="danger">是</Badge>
+                            <Badge tone="danger">必填</Badge>
                           ) : (
-                            <span class="text-[var(--muted)]">否</span>
+                            <span class="text-[var(--muted)]">—</span>
                           )}
                         </td>
-                        <td class="max-w-[200px] px-3 py-2 font-mono-code text-[12px] text-[var(--text-secondary)] break-all">
+                        <td class="max-w-[200px] px-3.5 py-2.5 font-mono-code text-[12.5px] text-[var(--text-secondary)] break-all">
                           {row.hasDefault ? formatPreviewValue(row.defaultValue) : "—"}
                         </td>
-                        <td class="px-3 py-2 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        <td class="px-3.5 py-2.5 text-[12.5px] text-[var(--text-secondary)] whitespace-nowrap">
                           {row.constraints || "—"}
                         </td>
-                        <td class="min-w-[180px] px-3 py-2 text-[var(--text)]">
+                        <td class="min-w-[180px] px-3.5 py-2.5 text-[var(--text)]">
                           {row.description || "—"}
                         </td>
                       </tr>
@@ -127,24 +121,21 @@ export function ModelInspectView({
             )}
           </div>
 
-          <div class="space-y-2">
-            <h4 class="text-[12.5px] font-semibold text-[var(--text-secondary)]">
-              交付产物（输出映射）
+          <div class="space-y-2.5">
+            <h4 class="text-[13.5px] font-semibold text-[var(--text-secondary)]">
+              交付产物
             </h4>
             <div class="flex flex-wrap gap-2">
               {draft.outputs.length === 0 ? (
-                <span class="text-[12.5px] text-[var(--muted)]">未配置输出映射</span>
+                <span class="text-[13.5px] text-[var(--muted)]">未配置输出映射</span>
               ) : (
                 draft.outputs.map((out) => (
                   <span
                     key={out.uid}
-                    class="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1 font-mono-code text-[12px] text-[var(--text)]"
+                    class="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1.5 font-mono-code text-[13px] text-[var(--text)]"
                   >
-                    <span class="font-semibold">{out.key || "未命名"}</span>
-                    <Badge tone="muted">{out.type}</Badge>
-                    <span class="text-[var(--muted)]">
-                      {out.node || "?"}.{out.field || "?"}
-                    </span>
+                    <span class="font-medium">{out.key || "未命名"}</span>
+                    <span class="text-[12px] text-[var(--muted)]">{out.type}</span>
                   </span>
                 ))
               )}
@@ -157,9 +148,9 @@ export function ModelInspectView({
         <button
           type="button"
           onClick={() => store.toggleRawSchemaExpanded()}
-          class="flex w-full items-center justify-between px-4 py-2.5 text-left cursor-pointer"
+          class="flex w-full items-center justify-between px-5 py-3.5 text-left cursor-pointer"
         >
-          <span class="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text)]">
+          <span class="flex items-center gap-2 text-[14px] font-semibold text-[var(--text)]">
             {state.rawSchemaExpanded ? (
               <ChevronDown class="w-4 h-4 text-[var(--muted)]" />
             ) : (
@@ -167,13 +158,13 @@ export function ModelInspectView({
             )}
             <span>模型公开 JSON Schema</span>
           </span>
-          <span class="text-[12px] font-medium text-[var(--primary)]">
+          <span class="text-[13px] font-medium text-[var(--primary)]">
             {state.rawSchemaExpanded ? "收起" : "展开查看"}
           </span>
         </button>
         {state.rawSchemaExpanded && (
-          <div class="border-t border-[var(--border)] p-4">
-            <pre class="max-h-[420px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3 font-mono-code text-[12px] leading-relaxed text-[var(--text)]">
+          <div class="border-t border-[var(--border)] p-5">
+            <pre class="max-h-[420px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-4 font-mono-code text-[12.5px] leading-relaxed text-[var(--text)]">
               {JSON.stringify(effectiveSchema, null, 2)}
             </pre>
           </div>

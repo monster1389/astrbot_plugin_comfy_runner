@@ -151,9 +151,9 @@ export function App({
 
   return (
     <div class="flex h-full w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
-      <header class="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-3.5">
+      <header class="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-4">
         <nav
-          class="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5"
+          class="inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-1"
           role="tablist"
           aria-label="主视图切换"
         >
@@ -162,19 +162,19 @@ export function App({
             role="tab"
             aria-selected={activeView === "workflows"}
             onClick={() => switchMainView("workflows")}
-            class={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer ${
+            class={`inline-flex items-center gap-2 rounded-md px-3.5 py-1.5 text-[13.5px] font-medium transition-colors cursor-pointer ${
               activeView === "workflows"
                 ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text)]"
             }`}
           >
             <span>工作流</span>
-            <span class="rounded-full bg-[var(--primary-soft)] px-1.5 py-0.2 text-[11px] font-semibold text-[var(--primary)] tabular-nums">
+            <span class="text-[12.5px] text-[var(--muted)] tabular-nums">
               {wfState.items.length}
             </span>
             {wfDirty && (
               <span
-                class="h-1.5 w-1.5 rounded-full bg-[var(--primary)]"
+                class="h-2 w-2 rounded-full bg-[var(--primary)]"
                 title="工作流契约有未保存更改"
               />
             )}
@@ -185,36 +185,36 @@ export function App({
             role="tab"
             aria-selected={activeView === "loras"}
             onClick={() => switchMainView("loras")}
-            class={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer ${
+            class={`inline-flex items-center gap-2 rounded-md px-3.5 py-1.5 text-[13.5px] font-medium transition-colors cursor-pointer ${
               activeView === "loras"
                 ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text)]"
             }`}
           >
-            <span>LoRA 元数据</span>
+            <span>LoRA</span>
             {loraState.loaded && (
-              <span class="rounded-full bg-[var(--surface-elevated)] px-1.5 py-0.2 text-[11px] text-[var(--text-secondary)] tabular-nums">
+              <span class="text-[12.5px] text-[var(--muted)] tabular-nums">
                 {loraState.items.length}
               </span>
             )}
             {loraDirty && (
               <span
-                class="h-1.5 w-1.5 rounded-full bg-[var(--primary)]"
-                title="LoRA 元数据有未保存更改"
+                class="h-2 w-2 rounded-full bg-[var(--primary)]"
+                title="LoRA 有未保存更改"
               />
             )}
           </button>
         </nav>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2.5">
           {activeView === "workflows" ? (
             <Button
               variant="primary"
-              size="sm"
+              size="md"
               loading={wfState.busyAction === "upload"}
               onClick={() => workflowsStore.openImportModal("upload")}
             >
-              {wfState.busyAction !== "upload" && <Upload class="w-3.5 h-3.5" />}
+              {wfState.busyAction !== "upload" && <Upload class="w-4 h-4" />}
               <span>导入工作流</span>
             </Button>
           ) : (
@@ -226,8 +226,8 @@ export function App({
                   disabled={lorasStore.isBusy()}
                   onClick={() => lorasStore.requestCleanMissing()}
                 >
-                  <Trash2 class="w-3.5 h-3.5" />
-                  <span>清理远端缺失 ({missingLoraCount})</span>
+                  <Trash2 class="w-4 h-4" />
+                  <span>清理缺失 {missingLoraCount}</span>
                 </Button>
               )}
               <Button
@@ -236,18 +236,18 @@ export function App({
                 disabled={lorasStore.isBusy()}
                 onClick={() => lorasStore.requestRefreshRemote()}
               >
-                {!loraState.refreshingRemote && <RefreshCw class="w-3.5 h-3.5" />}
-                <span>刷新远端列表</span>
+                {!loraState.refreshingRemote && <RefreshCw class="w-4 h-4" />}
+                <span>刷新远端</span>
               </Button>
               <Button
-                size="sm"
+                size="md"
                 variant="primary"
                 loading={loraState.saving}
                 disabled={!loraDirty || lorasStore.isBusy()}
                 onClick={() => void lorasStore.saveAll()}
-                title="保存全部 LoRA 元数据更改 (Ctrl+S)"
+                title="保存全部 LoRA 更改 (Ctrl+S)"
               >
-                {!loraState.saving && <Save class="w-3.5 h-3.5" />}
+                {!loraState.saving && <Save class="w-4 h-4" />}
                 <span>保存更改</span>
               </Button>
             </>
@@ -287,8 +287,8 @@ export function App({
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-xs">
           <div class="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-[var(--primary)] bg-[var(--surface)] px-12 py-10 text-center shadow-[var(--shadow-md)]">
             <Upload class="w-9 h-9 text-[var(--primary)]" />
-            <p class="text-[14px] font-medium text-[var(--text)]">
-              松开以上传 ComfyUI API 格式工作流（.json）
+            <p class="text-[15px] font-medium text-[var(--text)]">
+              松开以上传 ComfyUI API 格式工作流
             </p>
           </div>
         </div>

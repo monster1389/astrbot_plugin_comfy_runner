@@ -167,7 +167,7 @@ export function WorkflowWorkspace({
   if (state.loadingDetail && !state.detail) {
     return (
       <section class="flex flex-1 min-w-0 items-center justify-center bg-[var(--bg)]">
-        <div class="flex items-center gap-2 text-[13px] text-[var(--muted)]">
+        <div class="flex items-center gap-2.5 text-[14px] text-[var(--muted)]">
           <RefreshCw class="w-4 h-4 animate-spin text-[var(--primary)]" />
           <span>正在加载工作流详情...</span>
         </div>
@@ -179,7 +179,7 @@ export function WorkflowWorkspace({
     return (
       <section class="flex flex-1 min-w-0 flex-col bg-[var(--bg)] overflow-hidden">
         {state.remoteState.kind === "unreachable" && (
-          <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2">
+          <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-2.5">
             <Banner
               tone="warn"
               actions={
@@ -193,37 +193,33 @@ export function WorkflowWorkspace({
               }
             >
               <span class="font-medium">ComfyUI 远端暂不可达，当前展示本地校验结果。</span>
-              <span class="ml-1.5 text-[11.5px] text-[var(--text-secondary)] break-all">
+              <span class="ml-2 text-[12.5px] text-[var(--text-secondary)] break-all">
                 {state.remoteState.error}
               </span>
             </Banner>
           </div>
         )}
         <div class="flex flex-1 items-center justify-center p-6">
-        <div class="flex max-w-md flex-col items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-8 py-9 text-center shadow-[var(--shadow-sm)]">
-          <div class="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--primary-soft)] text-[var(--primary)]">
-            <FileCode2 class="w-6 h-6" />
+          <div class="flex max-w-md flex-col items-center gap-3.5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-10 py-10 text-center shadow-[var(--shadow-sm)]">
+            <div class="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--primary-soft)] text-[var(--primary)]">
+              <FileCode2 class="w-6 h-6" />
+            </div>
+            <h2 class="text-[16px] font-semibold text-[var(--text)]">
+              选择一个工作流开始配置
+            </h2>
+            <p class="text-[13.5px] text-[var(--text-secondary)] leading-relaxed">
+              从左侧列表挑选工作流，或直接将 ComfyUI API 格式的 JSON 文件拖入页面。
+            </p>
+            <Button
+              variant="primary"
+              size="md"
+              class="mt-1"
+              onClick={() => store.openImportModal("upload")}
+            >
+              <Upload class="w-4 h-4" />
+              <span>导入工作流</span>
+            </Button>
           </div>
-          <h2 class="text-[15px] font-semibold text-[var(--text)]">
-            选择一个工作流开始配置
-          </h2>
-          <p class="text-[12.5px] text-[var(--text-secondary)] leading-relaxed">
-            从左侧列表挑选工作流，或将 ComfyUI API 格式的{" "}
-            <code class="font-mono-code rounded bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[12px]">
-              .json
-            </code>{" "}
-            文件直接拖入页面导入。
-          </p>
-          <Button
-            variant="primary"
-            size="md"
-            class="mt-1"
-            onClick={() => store.openImportModal("upload")}
-          >
-            <Upload class="w-4 h-4" />
-            <span>导入工作流</span>
-          </Button>
-        </div>
         </div>
       </section>
     );
@@ -236,27 +232,27 @@ export function WorkflowWorkspace({
 
   return (
     <section class="flex flex-1 min-w-0 flex-col bg-[var(--bg)] overflow-hidden">
-      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2.5">
-        <div class="flex min-w-0 flex-1 items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-3">
+        <div class="flex min-w-0 flex-1 items-center gap-2.5">
           <h2
-            class="min-w-0 truncate text-[15px] font-semibold text-[var(--text)]"
+            class="min-w-0 truncate text-[16px] font-semibold text-[var(--text)]"
             title={detail.stem}
           >
             {detail.stem}
           </h2>
           {isDirty && <Badge tone="primary">未保存</Badge>}
-          {!detail.has_workflow && <Badge tone="danger">缺少 .json</Badge>}
+          {!detail.has_workflow && <Badge tone="danger">缺工作流文件</Badge>}
           {!detail.has_contract && <Badge tone="warn">未建契约</Badge>}
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2.5">
           <Switch
             checked={draft.model_visible}
             onChange={(v) => store.updateBasics({ model_visible: v })}
             label="模型可见"
           />
 
-          <div class="h-4 w-px bg-[var(--border)] hidden sm:block" />
+          <div class="h-5 w-px bg-[var(--border)] hidden sm:block" />
 
           <Button
             size="sm"
@@ -265,20 +261,10 @@ export function WorkflowWorkspace({
             onClick={() => void store.checkRemoteCurrent()}
             title="从 ComfyUI 核对当前工作流节点定义"
           >
-            {state.busyAction !== "remote" && <RefreshCw class="w-3.5 h-3.5" />}
+            {state.busyAction !== "remote" && <RefreshCw class="w-4 h-4" />}
             <span>
               {state.remoteState.kind === "available" ? "已核对远端" : "核对远端"}
             </span>
-          </Button>
-
-          <Button
-            size="sm"
-            disabled={!isDirty || isBusy}
-            onClick={() => store.revertDraft()}
-            title="放弃当前未保存改动"
-          >
-            <RotateCcw class="w-3.5 h-3.5" />
-            <span>还原</span>
           </Button>
 
           <Button
@@ -289,19 +275,8 @@ export function WorkflowWorkspace({
             onClick={() => void store.saveContract()}
             title="保存并热刷新契约 (Ctrl+S)"
           >
-            {state.busyAction !== "save" && <Save class="w-3.5 h-3.5" />}
+            {state.busyAction !== "save" && <Save class="w-4 h-4" />}
             <span>保存契约</span>
-          </Button>
-
-          <Button
-            size="sm"
-            variant="dangerGhost"
-            disabled={isBusy}
-            onClick={() => store.setDeleteConfirmOpen(!state.deleteConfirmOpen)}
-            title="删除契约或工作流文件"
-          >
-            <Trash2 class="w-3.5 h-3.5" />
-            <span>删除</span>
           </Button>
 
           <div class="relative" ref={menuRef}>
@@ -310,27 +285,52 @@ export function WorkflowWorkspace({
               aria-label="更多操作"
               aria-expanded={menuOpen}
               onClick={() => setMenuOpen((prev) => !prev)}
-              class="px-2"
+              class="w-8.5 px-0"
             >
               <MoreHorizontal class="w-4 h-4" />
             </Button>
             {menuOpen && (
-              <div class="animate-fade-in absolute right-0 top-full z-30 mt-1.5 w-44 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] py-1 shadow-[var(--shadow-md)]">
+              <div class="animate-fade-in absolute right-0 top-full z-30 mt-1.5 w-48 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] py-1.5 shadow-[var(--shadow-md)]">
+                <button
+                  type="button"
+                  disabled={!isDirty || isBusy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    store.revertDraft();
+                  }}
+                  class="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <RotateCcw class="w-4 h-4 text-[var(--muted)]" />
+                  <span>还原更改</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleCopyJson()}
-                  class="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                  class="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
                 >
-                  <Copy class="w-3.5 h-3.5 text-[var(--muted)]" />
+                  <Copy class="w-4 h-4 text-[var(--muted)]" />
                   <span>复制契约 JSON</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleExportJson}
-                  class="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                  class="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
                 >
-                  <Download class="w-3.5 h-3.5 text-[var(--muted)]" />
-                  <span>导出 .tool.json</span>
+                  <Download class="w-4 h-4 text-[var(--muted)]" />
+                  <span>导出契约文件</span>
+                </button>
+                <div class="my-1 border-t border-[var(--border)]" />
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    store.setDeleteConfirmOpen(!state.deleteConfirmOpen);
+                  }}
+                  class="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13.5px] text-[var(--danger)] hover:bg-[var(--danger-soft)] disabled:opacity-40 cursor-pointer"
+                >
+                  <Trash2 class="w-4 h-4" />
+                  <span>删除</span>
                 </button>
               </div>
             )}
@@ -339,7 +339,7 @@ export function WorkflowWorkspace({
       </div>
 
       {state.remoteState.kind === "unreachable" && (
-        <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2">
+        <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-2.5">
           <Banner
             tone="warn"
             actions={
@@ -353,7 +353,7 @@ export function WorkflowWorkspace({
             }
           >
             <span class="font-medium">ComfyUI 远端暂不可达，当前展示本地校验结果。</span>
-            <span class="ml-1.5 text-[11.5px] text-[var(--text-secondary)] break-all">
+            <span class="ml-2 text-[12.5px] text-[var(--text-secondary)] break-all">
               {state.remoteState.error}
             </span>
           </Banner>
@@ -361,7 +361,7 @@ export function WorkflowWorkspace({
       )}
 
       {state.deleteConfirmOpen && (
-        <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2 animate-fade-in">
+        <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-2.5 animate-fade-in">
           <Banner
             tone="danger"
             actions={
@@ -397,40 +397,37 @@ export function WorkflowWorkspace({
             }
           >
             {detail.has_contract
-              ? "选择删除范围：仅删工具契约会保留 .json 以便后续重配；删除工作流与契约不可撤销。"
-              : "确认删除该工作流文件（.json）？此操作不可撤销。"}
+              ? "仅删工具契约会保留原工作流文件以便重配；删除工作流与契约不可撤销。"
+              : "确认删除该工作流文件？此操作不可撤销。"}
           </Banner>
         </div>
       )}
 
       {issues.length > 0 && (
-        <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2">
-          <div class="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2">
+        <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-2.5">
+          <div class="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--danger)]">
+              <div class="flex items-center gap-2 text-[13.5px] font-medium text-[var(--danger)]">
                 <AlertTriangle class="w-4 h-4 shrink-0" />
-                <span>
-                  发现 {issues.length} 个校验问题
-                  {issues.some((i) => i.target) ? "（点击可定位）" : ""}
-                </span>
+                <span>发现 {issues.length} 个校验问题</span>
               </div>
               <button
                 type="button"
                 onClick={() => store.toggleValidationExpanded()}
-                class="text-[12px] font-medium text-[var(--danger)] hover:underline cursor-pointer"
+                class="text-[13px] font-medium text-[var(--danger)] hover:underline cursor-pointer"
               >
-                {state.validationExpanded ? "收起" : "展开详情"}
+                {state.validationExpanded ? "收起" : "查看详情"}
               </button>
             </div>
             {state.validationExpanded && (
-              <ul class="mt-2 max-h-28 space-y-1 overflow-y-auto pr-1">
+              <ul class="mt-2.5 max-h-32 space-y-1.5 overflow-y-auto pr-1">
                 {issues.map((issue, idx) => (
-                  <li key={`${issue.source}-${idx}`}>
+                  <li key={`${issue.source}-${idx}-${issue.message}`}>
                     {issue.target ? (
                       <button
                         type="button"
                         onClick={() => handleFocusIssue(issue)}
-                        class="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-[12px] text-[var(--text)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                        class="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--danger-soft)] cursor-pointer"
                       >
                         <Badge tone={issue.source === "本地" ? "danger" : "warn"}>
                           {issue.source}
@@ -438,7 +435,7 @@ export function WorkflowWorkspace({
                         <span class="min-w-0 flex-1 break-words">{issue.message}</span>
                       </button>
                     ) : (
-                      <div class="flex items-start gap-2 px-1.5 py-1 text-[12px] text-[var(--text)]">
+                      <div class="flex items-start gap-2 px-2 py-1.5 text-[13px] text-[var(--text)]">
                         <Badge tone={issue.source === "本地" ? "danger" : "warn"}>
                           {issue.source}
                         </Badge>
@@ -453,8 +450,8 @@ export function WorkflowWorkspace({
         </div>
       )}
 
-      <div class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-4">
-        <div class="flex items-center gap-1" role="tablist" aria-label="工作区视图">
+      <div class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-5">
+        <div class="flex items-center gap-2" role="tablist" aria-label="工作区视图">
           {TABS.map(([id, label]) => {
             const active = state.activeTab === id;
             return (
@@ -464,7 +461,7 @@ export function WorkflowWorkspace({
                 role="tab"
                 aria-selected={active}
                 onClick={() => store.switchTab(id)}
-                class={`relative px-3 py-2.5 text-[13px] font-medium transition-colors cursor-pointer ${
+                class={`relative px-3 py-3 text-[14px] font-medium transition-colors cursor-pointer ${
                   active
                     ? "text-[var(--primary)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text)]"
@@ -489,20 +486,15 @@ export function WorkflowWorkspace({
             onClick={() => store.toggleNodeBrowser()}
             class="my-1.5"
           >
-            <Network class="w-3.5 h-3.5" />
+            <Network class="w-4 h-4" />
             <span>节点浏览器</span>
-            <span class="rounded-full bg-black/15 px-1.5 text-[11px] tabular-nums">
-              {nodes.length}
-            </span>
+            <span class="opacity-75 tabular-nums">{nodes.length}</span>
           </Button>
         )}
       </div>
 
       <div class="flex flex-1 min-h-0 min-w-0 overflow-hidden">
-        <div
-          ref={mainScrollRef}
-          class="flex-1 min-w-0 overflow-y-auto p-4"
-        >
+        <div ref={mainScrollRef} class="flex-1 min-w-0 overflow-y-auto p-5">
           <div class="mx-auto max-w-4xl h-full">
             {state.activeTab === "form" && (
               <ContractEditor

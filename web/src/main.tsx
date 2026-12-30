@@ -4,12 +4,12 @@ import { LorasStore } from "./domain/loras.ts";
 import { WorkflowsStore } from "./domain/workflows.ts";
 import { App } from "./ui/App.tsx";
 
-function renderError(root: HTMLElement, title: string, message: string) {
+function renderError(root: HTMLElement, title: string, message: string): void {
   render(
     <div class="flex h-full items-center justify-center p-6">
       <div class="max-w-md rounded-xl border border-[var(--danger-border)] bg-[var(--surface)] p-6 text-center shadow-[var(--shadow-sm)]">
-        <h1 class="text-[15px] font-semibold text-[var(--danger)]">{title}</h1>
-        <p class="mt-2 text-[13px] text-[var(--text-secondary)]">{message}</p>
+        <h1 class="text-[16px] font-semibold text-[var(--danger)]">{title}</h1>
+        <p class="mt-2 text-[14px] text-[var(--text-secondary)]">{message}</p>
       </div>
     </div>,
     root,

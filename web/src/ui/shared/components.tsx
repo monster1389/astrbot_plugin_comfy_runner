@@ -13,9 +13,9 @@ interface ButtonProps extends Omit<JSX.ButtonHTMLAttributes<HTMLButtonElement>, 
 }
 
 const BUTTON_SIZE_CLASSES: Record<ButtonSize, string> = {
-  xs: "h-6 px-2 text-[11.5px] rounded-md gap-1",
-  sm: "h-7.5 px-2.5 text-[12px] rounded-lg gap-1.5",
-  md: "h-8.5 px-3 text-[13px] rounded-lg gap-1.5",
+  xs: "h-8 px-2.5 text-[12.5px] rounded-lg gap-1.5",
+  sm: "h-8.5 px-3 text-[13px] rounded-lg gap-1.5",
+  md: "h-9 px-3.5 text-[13.5px] rounded-lg gap-1.5",
 };
 
 const BUTTON_VARIANT_STYLES: Record<ButtonVariant, string> = {
@@ -49,27 +49,20 @@ export function Button({
       class={`inline-flex shrink-0 items-center justify-center font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)] ${BUTTON_SIZE_CLASSES[size]} ${BUTTON_VARIANT_STYLES[variant]} ${className}`}
       {...rest}
     >
-      {loading && <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0" />}
+      {loading && <Loader2 class="w-4 h-4 animate-spin shrink-0" />}
       {children}
     </button>
   );
 }
 
-export type BadgeTone = "muted" | "primary" | "success" | "warn" | "danger" | "accent";
+export type BadgeTone = "muted" | "primary" | "success" | "warn" | "danger";
 
 const BADGE_CLASSES: Record<BadgeTone, string> = {
-  muted:
-    "bg-[var(--surface-elevated)] text-[var(--text-secondary)] border-[var(--border)]",
-  primary:
-    "bg-[var(--primary-soft)] text-[var(--primary)] border-transparent",
-  success:
-    "bg-[var(--success-soft)] text-[var(--success)] border-transparent",
-  warn:
-    "bg-[var(--warning-soft)] text-[var(--warning)] border-[var(--warning-border)]",
-  danger:
-    "bg-[var(--danger-soft)] text-[var(--danger)] border-[var(--danger-border)]",
-  accent:
-    "bg-[var(--accent-soft)] text-[var(--accent)] border-transparent",
+  muted: "bg-[var(--surface-elevated)] text-[var(--text-secondary)]",
+  primary: "bg-[var(--tag-info-bg)] text-[var(--tag-info-fg)]",
+  success: "bg-[var(--tag-ok-bg)] text-[var(--tag-ok-fg)]",
+  warn: "bg-[var(--tag-warn-bg)] text-[var(--tag-warn-fg)]",
+  danger: "bg-[var(--tag-req-bg)] text-[var(--tag-req-fg)]",
 };
 
 export function Badge({
@@ -86,7 +79,7 @@ export function Badge({
   return (
     <span
       title={title}
-      class={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap ${BADGE_CLASSES[tone]} ${className}`}
+      class={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium leading-4.5 whitespace-nowrap ${BADGE_CLASSES[tone]} ${className}`}
     >
       {children}
     </span>
@@ -106,7 +99,7 @@ export function Switch({
 }) {
   return (
     <label
-      class={`inline-flex shrink-0 items-center gap-2 select-none ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
+      class={`inline-flex shrink-0 items-center gap-2.5 select-none ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
     >
       <span class="relative inline-flex items-center">
         <input
@@ -116,10 +109,10 @@ export function Switch({
           onChange={(ev) => onChange((ev.currentTarget as HTMLInputElement).checked)}
           class="peer sr-only"
         />
-        <span class="h-4.5 w-8 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] transition-colors peer-checked:border-[var(--primary)] peer-checked:bg-[var(--primary)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--primary)] peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-[var(--surface)]" />
-        <span class="pointer-events-none absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform peer-checked:translate-x-3.5" />
+        <span class="h-5 w-9 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] transition-colors peer-checked:border-[var(--primary)] peer-checked:bg-[var(--primary)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--primary)] peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-[var(--surface)]" />
+        <span class="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform peer-checked:translate-x-4" />
       </span>
-      {label && <span class="text-[12.5px] font-medium text-[var(--text)] whitespace-nowrap">{label}</span>}
+      {label && <span class="text-[13.5px] font-medium text-[var(--text)] whitespace-nowrap">{label}</span>}
     </label>
   );
 }
@@ -139,7 +132,7 @@ export function SearchInput({
 }) {
   return (
     <div class={`relative flex items-center min-w-0 ${className}`}>
-      <Search class="pointer-events-none absolute left-2.5 w-3.5 h-3.5 text-[var(--muted)]" />
+      <Search class="pointer-events-none absolute left-3 w-4 h-4 text-[var(--muted)]" />
       <input
         type="text"
         value={value}
@@ -147,14 +140,14 @@ export function SearchInput({
         placeholder={placeholder}
         autoComplete="off"
         onInput={(ev) => onInput((ev.currentTarget as HTMLInputElement).value)}
-        class="field-control pl-8 pr-7 py-1.5 text-[12.5px]"
+        class="field-control pl-9 pr-8 py-1.5 text-[13.5px]"
       />
       {value && (
         <button
           type="button"
           aria-label="清空搜索"
           onClick={() => onInput("")}
-          class="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
+          class="absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
         >
           <X class="w-3.5 h-3.5" />
         </button>
@@ -183,9 +176,9 @@ export function Banner({
 
   return (
     <div
-      class={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12.5px] ${styles} ${className}`}
+      class={`flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3.5 py-2.5 text-[13px] ${styles} ${className}`}
     >
-      <div class="flex min-w-0 flex-1 items-start gap-2">
+      <div class="flex min-w-0 flex-1 items-start gap-2.5">
         {tone === "info" ? (
           <Info class="mt-0.5 w-4 h-4 shrink-0" />
         ) : (
@@ -193,7 +186,7 @@ export function Banner({
         )}
         <div class="min-w-0 flex-1 break-words text-[var(--text)]">{children}</div>
       </div>
-      {actions && <div class="flex shrink-0 items-center gap-1.5">{actions}</div>}
+      {actions && <div class="flex shrink-0 items-center gap-2">{actions}</div>}
     </div>
   );
 }
@@ -217,7 +210,7 @@ export function Toast({
     <div
       role="status"
       aria-live="polite"
-      class={`animate-fade-in fixed top-14 left-1/2 z-50 flex max-w-[90vw] -translate-x-1/2 items-center gap-2 rounded-full border px-3.5 py-2 text-[12.5px] font-medium shadow-[var(--shadow-md)] ${toneStyles}`}
+      class={`animate-fade-in fixed top-16 left-1/2 z-50 flex max-w-[90vw] -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 text-[13px] font-medium shadow-[var(--shadow-md)] ${toneStyles}`}
     >
       {toast.kind === "ok" ? (
         <CheckCircle2 class="w-4 h-4 shrink-0" />
@@ -229,9 +222,9 @@ export function Toast({
         type="button"
         aria-label="关闭提示"
         onClick={onClose}
-        class="ml-1 inline-flex h-4.5 w-4.5 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
+        class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
       >
-        <X class="w-3 h-3" />
+        <X class="w-3.5 h-3.5" />
       </button>
     </div>
   );
@@ -260,18 +253,18 @@ export function ModalFrame({
         aria-modal="true"
         class={`animate-fade-in flex max-h-[90vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-md)] ${widthClass}`}
       >
-        <div class="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
-          <h2 class="text-[14px] font-semibold text-[var(--text)]">{title}</h2>
+        <div class="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
+          <h2 class="text-[15.5px] font-semibold text-[var(--text)]">{title}</h2>
           <button
             type="button"
             aria-label="关闭"
             onClick={onClose}
-            class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
+            class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
           >
             <X class="w-4 h-4" />
           </button>
         </div>
-        <div class="overflow-y-auto p-4">{children}</div>
+        <div class="overflow-y-auto p-5">{children}</div>
       </div>
     </div>
   );

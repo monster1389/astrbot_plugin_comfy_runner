@@ -161,15 +161,8 @@ export interface LoraCatalogResponse {
   items: LoraApiItem[];
 }
 
-export interface BridgeContext {
-  target?: string;
-  isDark?: boolean;
-  locale?: string;
-  themeColors?: Record<string, string | undefined>;
-}
-
 export interface PluginBridge {
-  ready(): Promise<BridgeContext | null | undefined>;
+  ready(): Promise<unknown>;
   apiGet<T>(endpoint: string, params?: Record<string, string>): Promise<T>;
   apiPost<T>(endpoint: string, body: Record<string, unknown>): Promise<T>;
   upload<T>(endpoint: string, file: File): Promise<T>;
