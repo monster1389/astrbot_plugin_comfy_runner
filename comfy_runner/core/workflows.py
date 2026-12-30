@@ -1265,6 +1265,71 @@ class WorkflowCatalog:
             )
         return checked
 
+    async def list_catalog(
+        self,
+        *,
+        remote: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """生成目录内全部工作流与契约的列表视图及远端可达性状态。
+
+        Args:
+            remote: 是否附带 ComfyUI 节点定义核对。
+            refresh: 是否清空进程级节点定义缓存后重新拉取。
+
+        Returns:
+            含 ``items``、``remote_available`` 与 ``remote_error`` 的字典。
+        """
+        reports = {report.path: report for report in self.inspect_all()}
+        if remote and refresh:
+            self.clear_node_cache()
+
+        stems = self.stems()
+        graphs: dict[str, dict[str, Any]] = {}
+        class_types: set[str] = set()
+        if remote:
+            for stem in stems:
+                contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
+                report = reports.get(contract_path)
+                contract = report.contract if report is not None else None
+                if contract is None:
+                    continue
+                try:
+                    graph = read_workflow(contract.workflow_path)
+                except ContractError:
+                    continue
+                graphs[stem] = graph
+                class_types.update(_class_types(graph, _contract_node_ids(contract)))
+
+        remote_available = False
+        remote_error = ""
+        node_defs: dict[str, dict[str, Any]] = {}
+        failures: dict[str, str] = {}
+        if remote and class_types:
+            node_defs, failures = await self._node_definitions(class_types, {})
+            remote_available, remote_error = _remote_reachability(
+                node_defs, failures
+            )
+        elif remote:
+            remote_available = True
+
+        items = [
+            self._item(
+                stem,
+                reports,
+                graphs.get(stem),
+                node_defs,
+                failures,
+                apply_remote=remote and remote_available,
+            )
+            for stem in stems
+        ]
+        return {
+            "items": items,
+            "remote_available": remote_available,
+            "remote_error": remote_error,
+        }
+
     async def list_items(
         self,
         *,
@@ -1280,14 +1345,8 @@ class WorkflowCatalog:
         Returns:
             工作流状态字典列表。
         """
-        reports = {report.path: report for report in self.inspect_all()}
-        if remote and refresh:
-            self.clear_node_cache()
-        request_cache: dict[str, dict[str, Any] | str] = {}
-        return [
-            await self._item(stem, reports, remote, request_cache)
-            for stem in self.stems()
-        ]
+        catalog = await self.list_catalog(remote=remote, refresh=refresh)
+        return catalog["items"]
 
     async def detail(
         self,
@@ -1329,8 +1388,10 @@ class WorkflowCatalog:
             else:
                 nodes = _nodes(graph)
 
+        remote_available = False
+        remote_error = ""
         if remote and graph:
-            await self._attach_remote(
+            remote_available, remote_error = await self._attach_remote(
                 nodes,
                 graph,
                 contract,
@@ -1352,6 +1413,8 @@ class WorkflowCatalog:
             "ok": not errors,
             "errors": errors,
             "inspect_preview": preview,
+            "remote_available": remote_available,
+            "remote_error": remote_error,
         }
 
     def save_workflow(
@@ -1456,6 +1519,8 @@ class WorkflowCatalog:
                 "ok": False,
                 "errors": str(exc).splitlines(),
                 "inspect_preview": None,
+                "remote_available": False,
+                "remote_error": "",
             }
 
         errors = validate_contract(contract)
@@ -1465,19 +1530,33 @@ class WorkflowCatalog:
             graph = read_workflow(contract.workflow_path)
         except ContractError:
             graph = {}
+        remote_available = False
+        remote_error = ""
         if remote and graph:
-            node_defs, failures = await self._node_definitions(
-                _class_types(graph, _contract_node_ids(contract)),
-                {},
-                refresh=refresh,
-            )
-            errors.extend(remote_target_errors(contract, graph, node_defs, failures))
+            class_types = _class_types(graph, _contract_node_ids(contract))
+            if class_types:
+                node_defs, failures = await self._node_definitions(
+                    class_types,
+                    {},
+                    refresh=refresh,
+                )
+                remote_available, remote_error = _remote_reachability(
+                    node_defs, failures
+                )
+                if remote_available:
+                    errors.extend(
+                        remote_target_errors(contract, graph, node_defs, failures)
+                    )
+            else:
+                remote_available = True
 
         preview = contract_view(contract, graph) if not errors and graph else None
         return {
             "ok": not errors,
             "errors": errors,
             "inspect_preview": preview,
+            "remote_available": remote_available,
+            "remote_error": remote_error,
         }
 
     def delete_entry(
@@ -1514,12 +1593,15 @@ class WorkflowCatalog:
             return
         raise ContractError("删除范围只能是 contract 或 all")
 
-    async def _item(
+    def _item(
         self,
         stem: str,
         reports: dict[Path, ContractReport],
-        remote: bool,
-        cache: dict[str, dict[str, Any] | str],
+        graph: dict[str, Any] | None,
+        node_defs: dict[str, dict[str, Any]],
+        failures: dict[str, str],
+        *,
+        apply_remote: bool,
     ) -> dict[str, Any]:
         workflow_path = self.workflow_dir / f"{stem}{WORKFLOW_SUFFIX}"
         contract_path = self.workflow_dir / f"{stem}{CONTRACT_SUFFIX}"
@@ -1527,8 +1609,8 @@ class WorkflowCatalog:
         contract = report.contract if report is not None else None
         errors = list(report.errors) if report is not None else []
 
-        if remote and contract is not None:
-            errors.extend(await self._remote_contract_errors(contract, cache))
+        if apply_remote and contract is not None and graph is not None:
+            errors.extend(remote_target_errors(contract, graph, node_defs, failures))
 
         hidden = (
             sorted(name for name, item in contract.inputs.items() if not item.visible)
@@ -1556,21 +1638,6 @@ class WorkflowCatalog:
             "output_count": len(contract.outputs) if contract is not None else 0,
         }
 
-    async def _remote_contract_errors(
-        self,
-        contract: ToolContract,
-        cache: dict[str, dict[str, Any] | str],
-    ) -> list[str]:
-        try:
-            graph = read_workflow(contract.workflow_path)
-        except ContractError:
-            return []
-        node_defs, failures = await self._node_definitions(
-            _class_types(graph, _contract_node_ids(contract)),
-            cache,
-        )
-        return remote_target_errors(contract, graph, node_defs, failures)
-
     async def _attach_remote(
         self,
         nodes: list[dict[str, Any]],
@@ -1579,13 +1646,16 @@ class WorkflowCatalog:
         errors: list[str],
         *,
         refresh: bool = False,
-    ) -> None:
+    ) -> tuple[bool, str]:
         class_types = {node["class_type"] for node in nodes if node["class_type"]}
+        if not class_types:
+            return True, ""
         node_defs, failures = await self._node_definitions(
             class_types,
             {},
             refresh=refresh,
         )
+        remote_available, remote_error = _remote_reachability(node_defs, failures)
         for node in nodes:
             class_type = node["class_type"]
             problem = failures.get(class_type)
@@ -1609,8 +1679,9 @@ class WorkflowCatalog:
                 "error": None,
                 "fields": _remote_fields(definition),
             }
-        if contract is not None:
+        if remote_available and contract is not None:
             errors.extend(remote_target_errors(contract, graph, node_defs, failures))
+        return remote_available, remote_error
 
     async def _node_definitions(
         self,
@@ -1712,6 +1783,22 @@ class WorkflowCatalog:
         return [
             f"{contract_path.name}: 工具名 {contract.name} 与 {', '.join(others)} 重复"
         ]
+
+
+def _remote_reachability(
+    node_defs: dict[str, dict[str, Any]],
+    failures: dict[str, str],
+) -> tuple[bool, str]:
+    if (
+        not node_defs
+        and failures
+        and all(
+            not reason.startswith("ComfyUI 未返回节点类型")
+            for reason in failures.values()
+        )
+    ):
+        return False, next(iter(failures.values()))
+    return True, ""
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:

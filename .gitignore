@@ -51,3 +51,6 @@ git提交.py
 
 # 参考文件
 docs/references
+
+# 前端依赖
+web/node_modules/

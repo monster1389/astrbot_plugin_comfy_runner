@@ -20,6 +20,7 @@ from ..core.workflows import (
 
 PLUGIN_NAME = "astrbot_plugin_comfy_runner"
 BASE_ROUTE = f"/{PLUGIN_NAME}"
+MAX_WORKFLOW_BYTES = 10 * 1024 * 1024
 
 
 class WebController:
@@ -118,12 +119,14 @@ class WebController:
         """
         remote = _remote_flag(request.query.get("remote"))
         refresh = _remote_flag(request.query.get("refresh"))
-        items = await self.catalog.list_items(remote=remote, refresh=refresh)
+        catalog = await self.catalog.list_catalog(remote=remote, refresh=refresh)
         return json_response(
             {
                 "workflow_dir": str(self.catalog.workflow_dir),
                 "active_tools": self._active_tools(),
-                "items": items,
+                "remote_available": catalog["remote_available"],
+                "remote_error": catalog["remote_error"],
+                "items": catalog["items"],
             }
         )
 
@@ -162,6 +165,8 @@ class WebController:
             return error_response("工作流名称不合法", status_code=400)
 
         content = await upload.read()
+        if len(content) > MAX_WORKFLOW_BYTES:
+            return error_response("工作流文件过大，不能超过 10 MB", status_code=400)
         try:
             data = json.loads(content.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -171,7 +176,8 @@ class WebController:
         except ContractError as exc:
             return error_response(str(exc), status_code=400)
         detail = await self.catalog.detail(stem, remote=False)
-        assert detail is not None
+        if detail is None:
+            return error_response(f"工作流 {stem} 不存在", status_code=404)
         return json_response(self._with_active_tools(detail))
 
     async def save_contract(self) -> JSONResponse:
@@ -197,7 +203,8 @@ class WebController:
         except ContractError as exc:
             return error_response(str(exc), status_code=400)
         detail = await self.catalog.detail(stem, remote=False)
-        assert detail is not None
+        if detail is None:
+            return error_response(f"工作流 {stem} 不存在", status_code=404)
         return json_response(self._with_active_tools(detail))
 
     async def preview_contract(self) -> JSONResponse:

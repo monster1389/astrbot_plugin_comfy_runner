@@ -152,7 +152,7 @@ def test_workflow_detail_normal_errors_and_remote_cache(tmp_path, monkeypatch):
 
 
 def test_workflow_detail_does_not_cache_remote_failures(tmp_path, monkeypatch):
-    """远端获取失败时不写入长期缓存，恢复后再次拉取即可成功。"""
+    """远端不可达时不写入长期缓存也不污染本地状态，恢复后再次拉取即可成功。"""
     write_pair(tmp_path)
     plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
     server = FakeComfyServer().install(monkeypatch)
@@ -161,7 +161,21 @@ def test_workflow_detail_does_not_cache_remote_failures(tmp_path, monkeypatch):
     st1, b1 = call_api(
         plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
     )
-    assert st1 == 200 and b1["errors"]
+    assert st1 == 200
+    assert b1["remote_available"] is False
+    assert b1["remote_error"]
+    assert b1["ok"] is True
+    assert b1["errors"] == []
+
+    st_list, b_list = call_api(
+        plugin, "GET", LIST_ROUTE, query={"remote": "true"}
+    )
+    assert st_list == 200
+    assert b_list["remote_available"] is False
+    assert b_list["remote_error"]
+    moss_item = next(i for i in b_list["items"] if i["stem"] == "moss")
+    assert moss_item["ok"] is True
+    assert moss_item["errors"] == []
 
     server.object_info_status = 200
     server.object_info = {
@@ -171,7 +185,10 @@ def test_workflow_detail_does_not_cache_remote_failures(tmp_path, monkeypatch):
     st2, b2 = call_api(
         plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
     )
-    assert st2 == 200 and b2["errors"] == []
+    assert st2 == 200
+    assert b2["remote_available"] is True
+    assert b2["remote_error"] == ""
+    assert b2["errors"] == []
 
 
 def test_upload_workflow_success_and_validation_rejections(tmp_path, monkeypatch):
@@ -372,3 +389,15 @@ def test_delete_workflow_scopes_and_errors(tmp_path, monkeypatch):
         plugin, "POST", DELETE_ROUTE, payload={"stem": "bad", "scope": "all"}
     )
     assert st_a404 == 404
+
+def test_upload_workflow_rejects_oversized_payload(tmp_path, monkeypatch):
+    """超过 10 MB 的工作流上传直接返回 400，避免无上限读入解析。"""
+    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
+    oversized = b" " * (10 * 1024 * 1024 + 1)
+    status, _ = call_api(
+        plugin,
+        "POST",
+        UPLOAD_ROUTE,
+        files=[("file", "huge.json", oversized)],
+    )
+    assert status == 400
