@@ -16,7 +16,6 @@ import {
 import {
   applyRemoteFieldToRow,
   buildInputRowFromField,
-  buildInspectPreview,
   buildOutputRowFromNode,
   collectLocalDraftIssues,
   contractToDraft,
@@ -258,14 +257,6 @@ export class WorkflowsStore {
     return mergeValidationItems(local, this.state.serverErrors);
   }
 
-  getEffectiveInspectSchema(): InspectPreview | null {
-    if (!this.state.draft) return null;
-    if (this.state.inspectPreview && !this.isDirty()) {
-      return this.state.inspectPreview;
-    }
-    return buildInspectPreview(this.state.draft, this.state.detail?.nodes ?? []).schema;
-  }
-
   private cancelPreviewTimer(): void {
     if (this.previewTimer !== null) {
       clearTimeout(this.previewTimer);
@@ -377,6 +368,9 @@ export class WorkflowsStore {
 
   requestSelectWorkflow(stem: string): void {
     if (!stem || stem === this.state.selectedStem) return;
+    if (this.state.rawJson.dirty) {
+      if (!this.applyRawJson()) return;
+    }
     this.guardUnsaved(() => this.selectWorkflow(stem));
   }
 
@@ -389,6 +383,7 @@ export class WorkflowsStore {
       loadingDetail: true,
       deleteConfirmOpen: false,
       browserSearch: "",
+      ...(this.state.busyAction === "remote" ? { busyAction: null } : {}),
     });
     try {
       const params: Record<string, string> = { stem };
@@ -403,24 +398,56 @@ export class WorkflowsStore {
     }
   }
 
+  private syncListItemFromDetail(detail: WorkflowDetail): WorkflowListItem[] {
+    const errors = Array.isArray(detail.errors) ? detail.errors : [];
+    const contract = detail.contract;
+    const inputEntries = contract?.inputs ? Object.entries(contract.inputs) : [];
+    const hiddenInputs = inputEntries
+      .filter(([, spec]) => spec.visible === false)
+      .map(([k]) => k)
+      .sort();
+    return this.state.items.map((item) => {
+      if (item.stem !== detail.stem) return item;
+      return {
+        ...item,
+        has_workflow: detail.has_workflow,
+        has_contract: detail.has_contract,
+        model_visible: contract ? Boolean(contract.model_visible) : false,
+        tool_name: contract ? contract.name : null,
+        description: contract ? contract.description : null,
+        ok: errors.length === 0,
+        errors,
+        input_count: inputEntries.length,
+        visible_input_count: inputEntries.length - hiddenInputs.length,
+        hidden_inputs: hiddenInputs,
+        output_count: contract?.outputs ? Object.keys(contract.outputs).length : 0,
+      };
+    });
+  }
+
   private applyDetail(
     detail: WorkflowDetail,
     options?: { resetUi?: boolean; fromRemote?: boolean },
   ): void {
     this.cancelPreviewTimer();
     const nodes = Array.isArray(detail.nodes) ? detail.nodes : [];
-    const draft = contractToDraft(detail.contract, detail.stem, nodes);
+    const resetUi = Boolean(options?.resetUi);
+    const prevDraft = !resetUi && this.state.selectedStem === detail.stem ? this.state.draft : null;
+    const draft = contractToDraft(detail.contract, detail.stem, nodes, prevDraft);
     const baselineSnapshot = draftSnapshot(draft);
     const safeJson = formatJson(draftToSafeContract(draft));
-    const resetUi = Boolean(options?.resetUi);
 
+    const validUids = new Set(draft.inputs.map((row) => row.uid));
     const expandedInputUids = resetUi
       ? new Set(
           !detail.has_contract && draft.inputs.length <= 2
             ? draft.inputs.map((row) => row.uid)
             : [],
         )
-      : this.state.expandedInputUids;
+      : new Set([...this.state.expandedInputUids].filter((uid) => validUids.has(uid)));
+    const expandedConstraintUids = resetUi
+      ? new Set<string>()
+      : new Set([...this.state.expandedConstraintUids].filter((uid) => validUids.has(uid)));
 
     const nextRemoteState: RemoteState = options?.fromRemote
       ? detail.remote_available
@@ -431,6 +458,7 @@ export class WorkflowsStore {
       : this.state.remoteState;
 
     this.patch({
+      items: this.syncListItemFromDetail(detail),
       selectedStem: detail.stem,
       loadingDetail: false,
       detail,
@@ -442,7 +470,7 @@ export class WorkflowsStore {
       remoteState: nextRemoteState,
       deleteConfirmOpen: false,
       expandedInputUids,
-      ...(resetUi ? { expandedConstraintUids: new Set<string>() } : {}),
+      expandedConstraintUids,
     });
   }
 
@@ -455,7 +483,8 @@ export class WorkflowsStore {
     if (!stem) return;
     if (this.state.busyAction === "remote") return;
     const seq = ++this.detailSeq;
-    if (!silent) {
+    const acquiredBusy = !silent;
+    if (acquiredBusy) {
       this.patch({ busyAction: "remote", remoteState: { kind: "checking" } });
     }
     try {
@@ -476,18 +505,20 @@ export class WorkflowsStore {
         nodes: Array.isArray(fresh.nodes) ? fresh.nodes : [],
         has_workflow: fresh.has_workflow,
         has_contract: fresh.has_contract,
+        ok: fresh.ok,
+        errors: Array.isArray(fresh.errors) ? fresh.errors : [],
         remote_available: fresh.remote_available,
         remote_error: fresh.remote_error,
       };
 
       const dirtyNow = this.isDirty();
       this.patch({
+        items: this.syncListItemFromDetail(nextDetail),
         detail: nextDetail,
         remoteState: nextRemoteState,
-        ...(!silent ? { busyAction: null } : {}),
         ...(!dirtyNow
           ? {
-              serverErrors: Array.isArray(fresh.errors) ? fresh.errors : [],
+              serverErrors: nextDetail.errors,
               inspectPreview: fresh.inspect_preview ?? null,
             }
           : {}),
@@ -507,11 +538,14 @@ export class WorkflowsStore {
       if (seq !== this.detailSeq) return;
       const msg = errorMessage(error);
       this.patch({
-        ...(!silent ? { busyAction: null } : {}),
         remoteState: { kind: "unreachable", error: msg },
       });
       if (!silent) {
         this.showToast(`远端核对失败：${msg}`, "warn");
+      }
+    } finally {
+      if (acquiredBusy && this.getState().busyAction === "remote") {
+        this.patch({ busyAction: null });
       }
     }
   }
@@ -756,8 +790,26 @@ export class WorkflowsStore {
     }
 
     const file = new File([jsonText], `${stem}.json`, { type: "application/json" });
-    this.updateImportModal({ error: null, submitting: true });
+    if (this.isDirty()) {
+      this.guardUnsaved(async () => {
+        const ok = await this.uploadWorkflowFile(file, { keepModalOnError: false });
+        if (!ok) {
+          this.patch({
+            modal: {
+              kind: "import",
+              tab: "paste",
+              stem,
+              jsonText,
+              error: this.state.toast?.kind === "err" ? this.state.toast.message : "导入失败",
+              submitting: false,
+            },
+          });
+        }
+      });
+      return false;
+    }
 
+    this.updateImportModal({ error: null, submitting: true });
     const ok = await this.uploadWorkflowFile(file, { keepModalOnError: true });
     if (ok) {
       this.patch({ modal: null });
@@ -791,10 +843,7 @@ export class WorkflowsStore {
     }
   }
 
-  private updateDraft(
-    updater: (draft: ContractDraft) => ContractDraft,
-    options?: { skipPreview?: boolean },
-  ): void {
+  private updateDraft(updater: (draft: ContractDraft) => ContractDraft): void {
     if (!this.state.draft) return;
     const nextDraft = updater(this.state.draft);
     const nextRawText = formatJson(draftToSafeContract(nextDraft));
@@ -802,9 +851,7 @@ export class WorkflowsStore {
       draft: nextDraft,
       rawJson: { text: nextRawText, dirty: false, parseError: null },
     });
-    if (!options?.skipPreview) {
-      this.scheduleLivePreview();
-    }
+    this.scheduleLivePreview();
   }
 
   updateBasics(patch: Partial<Pick<ContractDraft, "name" | "description" | "model_visible">>): void {
@@ -1097,7 +1144,9 @@ export class WorkflowsStore {
       parsed as ContractData,
       this.state.selectedStem,
       nodes,
+      this.state.draft,
     );
+    const validUids = new Set(nextDraft.inputs.map((row) => row.uid));
     this.patch({
       draft: nextDraft,
       rawJson: {
@@ -1105,6 +1154,12 @@ export class WorkflowsStore {
         dirty: false,
         parseError: null,
       },
+      expandedInputUids: new Set(
+        [...this.state.expandedInputUids].filter((uid) => validUids.has(uid)),
+      ),
+      expandedConstraintUids: new Set(
+        [...this.state.expandedConstraintUids].filter((uid) => validUids.has(uid)),
+      ),
     });
     this.scheduleLivePreview();
     return true;
@@ -1150,8 +1205,10 @@ export class WorkflowsStore {
           ? { remoteState: { kind: "unreachable", error: res.remote_error } }
           : {}),
       });
-    } catch {
-      if (seq !== this.previewSeq) return;
+    } catch (error) {
+      if (seq !== this.previewSeq || this.state.selectedStem !== stem) return;
+      this.patch({ inspectPreview: null });
+      this.showToast(`实时校验请求失败：${errorMessage(error)}`, "warn");
     }
   }
 }

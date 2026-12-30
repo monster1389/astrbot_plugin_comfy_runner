@@ -177,7 +177,29 @@ export function WorkflowWorkspace({
 
   if (!state.detail || !state.draft) {
     return (
-      <section class="flex flex-1 min-w-0 items-center justify-center bg-[var(--bg)] p-6">
+      <section class="flex flex-1 min-w-0 flex-col bg-[var(--bg)] overflow-hidden">
+        {state.remoteState.kind === "unreachable" && (
+          <div class="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-2">
+            <Banner
+              tone="warn"
+              actions={
+                <Button
+                  size="xs"
+                  loading={state.checkingAllRemote}
+                  onClick={() => void store.loadWorkflows({ remote: true, refresh: true })}
+                >
+                  重新核对
+                </Button>
+              }
+            >
+              <span class="font-medium">ComfyUI 远端暂不可达，当前展示本地校验结果。</span>
+              <span class="ml-1.5 text-[11.5px] text-[var(--text-secondary)] break-all">
+                {state.remoteState.error}
+              </span>
+            </Banner>
+          </div>
+        )}
+        <div class="flex flex-1 items-center justify-center p-6">
         <div class="flex max-w-md flex-col items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-8 py-9 text-center shadow-[var(--shadow-sm)]">
           <div class="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--primary-soft)] text-[var(--primary)]">
             <FileCode2 class="w-6 h-6" />
@@ -201,6 +223,7 @@ export function WorkflowWorkspace({
             <Upload class="w-4 h-4" />
             <span>导入工作流</span>
           </Button>
+        </div>
         </div>
       </section>
     );

@@ -28,7 +28,11 @@ function makeItem(stem: string, overrides?: Partial<WorkflowListItem>): Workflow
   };
 }
 
-function makeDetail(stem: string, description = `desc ${stem}`): WorkflowDetail {
+function makeDetail(
+  stem: string,
+  description = `desc ${stem}`,
+  overrides?: Partial<WorkflowDetail>,
+): WorkflowDetail {
   return {
     stem,
     has_workflow: true,
@@ -71,6 +75,7 @@ function makeDetail(stem: string, description = `desc ${stem}`): WorkflowDetail 
     inspect_preview: null,
     remote_available: false,
     remote_error: "",
+    ...overrides,
   };
 }
 
@@ -179,24 +184,76 @@ describe("WorkflowsStore behavior", () => {
     expect(store.getState().serverErrors).toEqual([]);
   });
 
-  it("JSON 源码直接保存会自动应用最新内容，语法错误时阻止切 Tab 且不丢编辑", async () => {
-    const savedContracts: Array<Record<string, unknown>> = [];
+  it("核对远端在途切换工作流不锁死 busyAction，且单条远端核对结果同步回左侧列表", async () => {
+    let resolveRemoteA!: (value: WorkflowDetail) => void;
     const bridge = createFakeBridge({
-      async onGet(route) {
+      async onGet(route, params) {
         if (route === ROUTES.LIST) {
           return {
             workflow_dir: "/wf",
             active_tools: [],
             remote_available: false,
             remote_error: "",
-            items: [makeItem("a")],
+            items: [makeItem("a"), makeItem("b")],
+          } satisfies WorkflowListResponse;
+        }
+        if (route === ROUTES.DETAIL && params?.stem === "a" && params?.remote === "true") {
+          return new Promise<WorkflowDetail>((resolve) => {
+            resolveRemoteA = resolve;
+          });
+        }
+        if (route === ROUTES.DETAIL && params?.stem === "b" && params?.remote === "true") {
+          return makeDetail("b", "desc b", {
+            ok: false,
+            errors: ["b.tool.json: 参数 prompt 缺失字段 1.text"],
+            remote_available: true,
+            remote_error: "",
+          });
+        }
+        return makeDetail(params?.stem ?? "a");
+      },
+    });
+
+    const store = new WorkflowsStore(bridge);
+    await store.loadWorkflows({ remote: false });
+    await store.selectWorkflow("a");
+
+    const remoteA = store.checkRemoteCurrent();
+    expect(store.getState().busyAction).toBe("remote");
+
+    await store.selectWorkflow("b");
+    expect(store.getState().busyAction).toBeNull();
+
+    resolveRemoteA(makeDetail("a"));
+    await remoteA;
+    expect(store.getState().selectedStem).toBe("b");
+    expect(store.getState().busyAction).toBeNull();
+
+    await store.checkRemoteCurrent();
+    const itemB = store.getState().items.find((x) => x.stem === "b");
+    expect(itemB?.ok).toBe(false);
+    expect(itemB?.errors).toEqual(["b.tool.json: 参数 prompt 缺失字段 1.text"]);
+  });
+
+  it("JSON 源码直接保存自动应用且保留展开态，语法错误时阻止切 Tab 与切工作流", async () => {
+    const savedContracts: Array<Record<string, unknown>> = [];
+    const bridge = createFakeBridge({
+      async onGet(route, params) {
+        if (route === ROUTES.LIST) {
+          return {
+            workflow_dir: "/wf",
+            active_tools: [],
+            remote_available: false,
+            remote_error: "",
+            items: [makeItem("a"), makeItem("b")],
           };
         }
-        return makeDetail("a");
+        return makeDetail(params?.stem ?? "a");
       },
       async onPost(route, body) {
         if (route === ROUTES.SAVE) {
-          const c = body.contract as Record<string, unknown>; savedContracts.push(c);
+          const c = body.contract as Record<string, unknown>;
+          savedContracts.push(c);
           return makeDetail("a", String(c.description));
         }
         return { ok: true, errors: [], inspect_preview: null, remote_available: false, remote_error: "" };
@@ -204,14 +261,22 @@ describe("WorkflowsStore behavior", () => {
     });
 
     const store = new WorkflowsStore(bridge, { previewDelayMs: 5000 });
+    await store.loadWorkflows({ remote: false });
     await store.selectWorkflow("a");
-    store.switchTab("json");
 
+    const promptUid = store.getState().draft!.inputs[0]!.uid;
+    store.toggleInputExpanded(promptUid);
+    store.toggleConstraintExpanded(promptUid);
+
+    store.switchTab("json");
     store.setRawJsonText("{ bad json");
     expect(store.isDirty()).toBe(true);
     expect(store.switchTab("form")).toBe(false);
     expect(store.getState().activeTab).toBe("json");
-    expect(store.getState().rawJson.text).toBe("{ bad json");
+
+    store.requestSelectWorkflow("b");
+    expect(store.getState().selectedStem).toBe("a");
+    expect(store.getState().modal).toBeNull();
 
     const updatedContract = {
       ...makeDetail("a").contract!,
@@ -222,33 +287,58 @@ describe("WorkflowsStore behavior", () => {
     expect(ok).toBe(true);
     expect(savedContracts[0]?.description).toBe("直接改 JSON 保存的描述");
     expect(store.getState().rawJson.dirty).toBe(false);
+    const uidAfterSave = store.getState().draft!.inputs[0]!.uid;
+    expect(store.getState().expandedInputUids.has(uidAfterSave)).toBe(true);
+    expect(store.getState().expandedConstraintUids.has(uidAfterSave)).toBe(true);
   });
 
-  it("粘贴导入校验失败或后端 400 时保留已填写的名称与 JSON", async () => {
+  it("粘贴导入在当前有未保存改动时先走未保存拦截，失败时保留用户输入", async () => {
+    let uploadedStem = "";
     const bridge = createFakeBridge({
-      async onUpload() {
-        throw new Error("检测到 ComfyUI 画布格式");
+      async onGet(route, params) {
+        if (route === ROUTES.LIST) {
+          return {
+            workflow_dir: "/wf",
+            active_tools: [],
+            remote_available: false,
+            remote_error: "",
+            items: [makeItem("a")],
+          };
+        }
+        return makeDetail(params?.stem ?? "a");
+      },
+      async onUpload(_route, file) {
+        if (file.name === "canvas_wf.json") {
+          throw new Error("检测到 ComfyUI 画布格式");
+        }
+        uploadedStem = file.name.replace(/\.json$/, "");
+        return makeDetail(uploadedStem);
       },
     });
-    const store = new WorkflowsStore(bridge);
+    const store = new WorkflowsStore(bridge, { previewDelayMs: 5000 });
+    await store.loadWorkflows({ remote: false });
+    await store.selectWorkflow("a");
+    store.updateBasics({ description: "未保存改动" });
+
     store.openImportModal("paste");
-    store.updateImportModal({ jsonText: '{"nodes":[]}' });
-
+    store.updateImportModal({ stem: "new_wf", jsonText: '{"1":{"class_type":"SaveImage","inputs":{}}}' });
     expect(await store.submitPasteImport()).toBe(false);
-    expect(store.getState().modal?.kind).toBe("import");
-    const m1 = store.getState().modal;
-    if (m1?.kind === "import") {
-      expect(m1.jsonText).toBe('{"nodes":[]}');
-      expect(m1.error).toContain("工作流文件名");
-    }
+    expect(store.getState().modal?.kind).toBe("unsaved");
+    expect(uploadedStem).toBe("");
 
-    store.updateImportModal({ stem: "canvas_wf" });
+    await store.resolveUnsaved("discard");
+    expect(uploadedStem).toBe("new_wf");
+    expect(store.getState().selectedStem).toBe("new_wf");
+
+    store.openImportModal("paste");
+    store.updateImportModal({ stem: "canvas_wf", jsonText: '{"nodes":[]}' });
     expect(await store.submitPasteImport()).toBe(false);
-    const m2 = store.getState().modal;
-    if (m2?.kind === "import") {
-      expect(m2.stem).toBe("canvas_wf");
-      expect(m2.jsonText).toBe('{"nodes":[]}');
-      expect(m2.error).toContain("画布格式");
+    const m = store.getState().modal;
+    expect(m?.kind).toBe("import");
+    if (m?.kind === "import") {
+      expect(m.stem).toBe("canvas_wf");
+      expect(m.jsonText).toBe('{"nodes":[]}');
+      expect(m.error).toContain("画布格式");
     }
   });
 

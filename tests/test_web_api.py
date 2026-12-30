@@ -401,3 +401,65 @@ def test_upload_workflow_rejects_oversized_payload(tmp_path, monkeypatch):
         files=[("file", "huge.json", oversized)],
     )
     assert status == 400
+
+def test_partial_cache_hit_followed_by_outage_marks_remote_unreachable(
+    tmp_path, monkeypatch
+):
+    """部分节点已命中进程缓存后 ComfyUI 断网时，仍判定远端不可达且不污染本地状态。"""
+    workflow_dir = write_pair(tmp_path)
+    extra_wf = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+        "2": {"class_type": "CustomSamplerX", "inputs": {"steps": 20}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+    }
+    extra_contract = {
+        "version": 1,
+        "name": "comfy_extra",
+        "description": "含新节点的工作流",
+        "model_visible": True,
+        "inputs": {
+            "steps": {
+                "type": "integer",
+                "description": "步数",
+                "target": {"node": "2", "field": "steps"},
+            }
+        },
+        "outputs": {
+            "image": {"type": "image", "target": {"node": "3", "field": "images"}},
+        },
+    }
+    (workflow_dir / "extra.json").write_text(json.dumps(extra_wf), encoding="utf-8")
+    (workflow_dir / "extra.tool.json").write_text(
+        json.dumps(extra_contract), encoding="utf-8"
+    )
+    plugin, _ = make_plugin(tmp_path, monkeypatch, control=admin_overrides())
+    server = FakeComfyServer().install(monkeypatch)
+    server.object_info = {
+        "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {}]}}},
+        "SaveImage": {"output_node": True, "input": {"required": {}}},
+    }
+
+    st_warm, b_warm = call_api(
+        plugin, "GET", DETAIL_ROUTE, query={"stem": "moss", "remote": "true"}
+    )
+    assert st_warm == 200 and b_warm["remote_available"] is True
+
+    server.object_info_status = 500
+    st_list, b_list = call_api(
+        plugin, "GET", LIST_ROUTE, query={"remote": "true"}
+    )
+    assert st_list == 200
+    assert b_list["remote_available"] is False
+    assert b_list["remote_error"]
+    extra_item = next(i for i in b_list["items"] if i["stem"] == "extra")
+    assert extra_item["ok"] is True
+    assert extra_item["errors"] == []
+
+    st_det, b_det = call_api(
+        plugin, "GET", DETAIL_ROUTE, query={"stem": "extra", "remote": "true"}
+    )
+    assert st_det == 200
+    assert b_det["remote_available"] is False
+    assert b_det["remote_error"]
+    assert b_det["ok"] is True
+    assert b_det["errors"] == []

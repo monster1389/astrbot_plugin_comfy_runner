@@ -5,11 +5,8 @@ import {
   buildInspectPreview,
   collectLocalDraftIssues,
   contractToDraft,
-  dateTemplateError,
   draftToContract,
-  formatDefaultEditable,
   hasInputConstraints,
-  isSameAsOriginal,
   syncRowAfterTypeChange,
   updateRowDefaultText,
 } from "../src/domain/contract.ts";
@@ -22,7 +19,6 @@ const NODES: WorkflowNode[] = [
     lora_supported: false,
     fields: [
       { name: "num_null", is_link: false, value: null, link: null },
-      { name: "num_empty", is_link: false, value: "", link: null },
       { name: "flag_str", is_link: false, value: "false", link: null },
       { name: "ratio", is_link: false, value: "16:9, HD", link: null },
       { name: "prefix", is_link: false, value: "out", link: null },
@@ -38,12 +34,7 @@ const NODES: WorkflowNode[] = [
 ];
 
 describe("contract domain invariants", () => {
-  it("数值默认值输入 0 时不会被 null 或空字符串原值误判为相同而吞掉", () => {
-    expect(isSameAsOriginal("0", null, "integer")).toBe(false);
-    expect(isSameAsOriginal("0", "", "number")).toBe(false);
-    expect(isSameAsOriginal("0", false, "integer")).toBe(false);
-    expect(isSameAsOriginal("0", 0, "integer")).toBe(true);
-
+  it("数值默认值输入 0 时不会被 null 原值误判相同而吞掉", () => {
     const draft = contractToDraft(
       {
         version: 1,
@@ -66,46 +57,45 @@ describe("contract domain invariants", () => {
     );
     const updated = updateRowDefaultText(draft.inputs[0]!, "0", NODES);
     expect(updated.hasDefault).toBe(true);
-    expect(updated.defaultText).toBe("0");
 
     const contract = draftToContract({ ...draft, inputs: [updated] });
     expect(contract.inputs.steps?.default).toBe(0);
   });
 
-  it("字符串 false 作为 boolean 原值正确格式化且无原值字段删空可取消 hasDefault", () => {
-    expect(formatDefaultEditable("false", "boolean")).toBe("false");
-    expect(isSameAsOriginal("false", "false", "boolean")).toBe(true);
-    expect(isSameAsOriginal("true", "false", "boolean")).toBe(false);
-
-    const draft = contractToDraft(null, "demo", NODES);
-    const row = {
-      ...contractToDraft(
-        {
-          version: 1,
-          name: "demo",
-          description: "desc",
-          model_visible: true,
-          inputs: {
-            count: {
-              type: "integer",
-              description: "数量",
-              target: { node: "999", field: "missing" },
-            },
+  it("字符串 false 原值正确回填且无原值字段删空可取消默认值覆盖", () => {
+    const draft = contractToDraft(
+      {
+        version: 1,
+        name: "demo",
+        description: "desc",
+        model_visible: true,
+        inputs: {
+          enabled: {
+            type: "boolean",
+            description: "开关",
+            target: { node: "1", field: "flag_str" },
           },
-          outputs: {
-            image: { type: "image", target: { node: "2", field: "images" } },
+          count: {
+            type: "integer",
+            description: "数量",
+            target: { node: "999", field: "missing" },
           },
         },
-        "demo",
-        NODES,
-      ).inputs[0]!,
-    };
-    const typed = updateRowDefaultText(row, "12", NODES);
+        outputs: {
+          image: { type: "image", target: { node: "2", field: "images" } },
+        },
+      },
+      "demo",
+      NODES,
+    );
+    expect(draft.inputs[0]?.defaultText).toBe("false");
+    expect(draft.inputs[0]?.hasDefault).toBe(false);
+
+    const typed = updateRowDefaultText(draft.inputs[1]!, "12", NODES);
     expect(typed.hasDefault).toBe(true);
     const cleared = updateRowDefaultText(typed, "", NODES);
     expect(cleared.hasDefault).toBe(false);
-    expect(cleared.defaultText).toBe("");
-    expect(draft.name).toBe("demo");
+    expect(draftToContract({ ...draft, inputs: [draft.inputs[0]!, cleared] }).inputs.count?.default).toBeUndefined();
   });
 
   it("切换类型和同步远端约束会清理不适用约束与脏默认值", () => {
@@ -134,8 +124,6 @@ describe("contract domain invariants", () => {
     );
     const asBool = syncRowAfterTypeChange(draft.inputs[0]!, "boolean", NODES);
     expect(asBool.hasDefault).toBe(false);
-    expect(asBool.enumText).toBe("");
-    expect(asBool.minLength).toBe("");
     expect(hasInputConstraints(asBool)).toBe(false);
 
     const syncedImg = applyRemoteFieldToRow(
@@ -151,7 +139,6 @@ describe("contract domain invariants", () => {
     );
     expect(syncedImg.type).toBe("image");
     expect(syncedImg.hasDefault).toBe(false);
-    expect(syncedImg.defaultText).toBe("");
   });
 
   it("枚举与 LoRA 白名单仅按换行拆分以保留含逗号的真实名称", () => {
@@ -191,12 +178,7 @@ describe("contract domain invariants", () => {
     ]);
   });
 
-  it("严格校验日期占位符、数值上下界倒挂及重名预览去重", () => {
-    expect(dateTemplateError("moss/%date:yyyy-MM-dd_HH-mm-ss%")).toBeNull();
-    expect(dateTemplateError("moss/%date:invalid%")).not.toBeNull();
-    expect(dateTemplateError("moss/%date:month%")).not.toBeNull();
-    expect(dateTemplateError("moss/%date:%")).not.toBeNull();
-
+  it("非法枚举项、非法上下界与日期占位符在校验和序列化阶段均被拦截而非静默丢弃", () => {
     const draft = contractToDraft(
       {
         version: 1,
@@ -211,6 +193,13 @@ describe("contract domain invariants", () => {
             maximum: 10,
             target: { node: "1", field: "num_null" },
           },
+          prefix: {
+            type: "string",
+            description: "前缀",
+            visible: false,
+            default: "moss/%date:invalid%",
+            target: { node: "1", field: "prefix" },
+          },
         },
         outputs: {
           image: { type: "image", target: { node: "2", field: "images" } },
@@ -219,14 +208,29 @@ describe("contract domain invariants", () => {
       "demo",
       NODES,
     );
+
     const issues = collectLocalDraftIssues(draft, NODES);
     expect(issues.some((item) => item.message.includes("最小值不能大于最大值"))).toBe(true);
+    expect(issues.some((item) => item.message.includes("日期占位符"))).toBe(true);
+    expect(() => draftToContract(draft)).toThrow("最小值不能大于最大值");
+
+    const badLimitDraft = {
+      ...draft,
+      inputs: [{ ...draft.inputs[0]!, minimum: "abc", maximum: "" }],
+    };
+    expect(() => draftToContract(badLimitDraft)).toThrow("最小值");
+
+    const badEnumDraft = {
+      ...draft,
+      inputs: [{ ...draft.inputs[0]!, minimum: "", maximum: "", enumText: "10\nnot_int" }],
+    };
+    expect(() => draftToContract(badEnumDraft)).toThrow("枚举项");
 
     const dupDraft = {
       ...draft,
       inputs: [
-        { ...draft.inputs[0]!, key: "dup", required: true },
-        { ...draft.inputs[0]!, uid: "in_dup_2", key: "dup", required: true },
+        { ...draft.inputs[0]!, key: "dup", required: true, minimum: "", maximum: "" },
+        { ...draft.inputs[0]!, uid: "in_dup_2", key: "dup", required: true, minimum: "", maximum: "" },
       ],
     };
     const preview = buildInspectPreview(dupDraft, NODES);

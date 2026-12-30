@@ -22,6 +22,10 @@ class ComfyError(RuntimeError):
     """与 ComfyUI 交互失败。"""
 
 
+class NodeNotFoundError(ComfyError):
+    """远端 ComfyUI 可达但未返回目标节点类型定义。"""
+
+
 class SubmitError(ComfyError):
     """ComfyUI 明确拒绝了这次工作流提交。"""
 
@@ -190,7 +194,7 @@ class ComfyClient:
 
         definition = data.get(class_type) if isinstance(data, dict) else None
         if not isinstance(definition, dict):
-            raise ComfyError(f"ComfyUI 未返回节点类型 {class_type} 的定义")
+            raise NodeNotFoundError(f"ComfyUI 未返回节点类型 {class_type} 的定义")
         return definition
 
     async def submit(self, graph: dict[str, Any]) -> str:

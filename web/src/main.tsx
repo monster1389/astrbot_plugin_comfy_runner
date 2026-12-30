@@ -4,6 +4,7 @@ import { resolveBrowserBridge } from "./domain/bridge.ts";
 import { LorasStore } from "./domain/loras.ts";
 import { WorkflowsStore } from "./domain/workflows.ts";
 import { App } from "./ui/App.tsx";
+import { applyTheme } from "./ui/shared/hooks.ts";
 
 async function mount() {
   const root = document.getElementById("app");
@@ -30,7 +31,10 @@ async function mount() {
     root,
   );
 
-  await bridge.ready();
+  const ctx = await bridge.ready();
+  if (ctx && typeof ctx.isDark === "boolean") {
+    applyTheme(ctx.isDark);
+  }
   await workflowsStore.bootstrap();
 }
 

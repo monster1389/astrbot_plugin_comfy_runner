@@ -18,6 +18,7 @@ from jsonschema.exceptions import ValidationError
 from ..infra.comfy import (
     OBJECT_INFO_TIMEOUT_SECONDS,
     ComfyError,
+    NodeNotFoundError,
     artifact_ref,
     ensure_success,
     is_link_value,
@@ -1245,7 +1246,7 @@ class WorkflowCatalog:
         if not class_types:
             return reports
 
-        node_defs, failures = await self._node_definitions(
+        node_defs, failures, _ = await self._node_definitions(
             class_types,
             {},
             refresh=refresh,
@@ -1306,10 +1307,11 @@ class WorkflowCatalog:
         node_defs: dict[str, dict[str, Any]] = {}
         failures: dict[str, str] = {}
         if remote and class_types:
-            node_defs, failures = await self._node_definitions(class_types, {})
-            remote_available, remote_error = _remote_reachability(
-                node_defs, failures
+            node_defs, failures, unreachable = await self._node_definitions(
+                class_types, {}
             )
+            remote_available = unreachable is None
+            remote_error = unreachable or ""
         elif remote:
             remote_available = True
 
@@ -1329,24 +1331,6 @@ class WorkflowCatalog:
             "remote_available": remote_available,
             "remote_error": remote_error,
         }
-
-    async def list_items(
-        self,
-        *,
-        remote: bool = False,
-        refresh: bool = False,
-    ) -> list[dict[str, Any]]:
-        """生成目录内全部工作流与契约的列表视图。
-
-        Args:
-            remote: 是否附带 ComfyUI 节点定义核对。
-            refresh: 是否清空进程级节点定义缓存后重新拉取。
-
-        Returns:
-            工作流状态字典列表。
-        """
-        catalog = await self.list_catalog(remote=remote, refresh=refresh)
-        return catalog["items"]
 
     async def detail(
         self,
@@ -1535,14 +1519,13 @@ class WorkflowCatalog:
         if remote and graph:
             class_types = _class_types(graph, _contract_node_ids(contract))
             if class_types:
-                node_defs, failures = await self._node_definitions(
+                node_defs, failures, unreachable = await self._node_definitions(
                     class_types,
                     {},
                     refresh=refresh,
                 )
-                remote_available, remote_error = _remote_reachability(
-                    node_defs, failures
-                )
+                remote_available = unreachable is None
+                remote_error = unreachable or ""
                 if remote_available:
                     errors.extend(
                         remote_target_errors(contract, graph, node_defs, failures)
@@ -1650,12 +1633,13 @@ class WorkflowCatalog:
         class_types = {node["class_type"] for node in nodes if node["class_type"]}
         if not class_types:
             return True, ""
-        node_defs, failures = await self._node_definitions(
+        node_defs, failures, unreachable = await self._node_definitions(
             class_types,
             {},
             refresh=refresh,
         )
-        remote_available, remote_error = _remote_reachability(node_defs, failures)
+        remote_available = unreachable is None
+        remote_error = unreachable or ""
         for node in nodes:
             class_type = node["class_type"]
             problem = failures.get(class_type)
@@ -1689,13 +1673,14 @@ class WorkflowCatalog:
         cache: dict[str, dict[str, Any] | str],
         *,
         refresh: bool = False,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str], str | None]:
         if refresh:
             for class_type in class_types:
                 self._node_def_cache.pop(class_type, None)
 
         node_defs: dict[str, dict[str, Any]] = {}
         failures: dict[str, str] = {}
+        unreachable_error: str | None = None
         missing: list[str] = []
 
         for class_type in sorted(class_types):
@@ -1717,33 +1702,38 @@ class WorkflowCatalog:
             results = await asyncio.gather(
                 *(self._fetch_node_definition(ct) for ct in missing)
             )
-            for class_type, definition, error in results:
+            for class_type, definition, error, unreachable in results:
                 if error is not None or definition is None:
                     reason = error or f"节点类型 {class_type} 无法核对"
                     cache[class_type] = reason
                     failures[class_type] = reason
+                    if unreachable and unreachable_error is None:
+                        unreachable_error = reason
                     continue
                 self._node_def_cache[class_type] = definition
                 cache[class_type] = definition
                 node_defs[class_type] = definition
 
-        return node_defs, failures
+        return node_defs, failures, unreachable_error
 
     async def _fetch_node_definition(
         self,
         class_type: str,
-    ) -> tuple[str, dict[str, Any] | None, str | None]:
+    ) -> tuple[str, dict[str, Any] | None, str | None, bool]:
         try:
             async with asyncio.timeout(self._object_info_timeout):
                 definition = await self._fetch_object_info(class_type)
         except TimeoutError:
             reason = f"读取节点定义超时（>{self._object_info_timeout:g}s）"
             logger.warning(f"[ComfyUI] 读取节点定义失败 {class_type}: {reason}")
-            return class_type, None, reason
+            return class_type, None, reason, True
+        except NodeNotFoundError as exc:
+            logger.warning(f"[ComfyUI] 节点类型不存在 {class_type}: {exc}")
+            return class_type, None, str(exc), False
         except ComfyError as exc:
             logger.warning(f"[ComfyUI] 读取节点定义失败 {class_type}: {exc}")
-            return class_type, None, str(exc)
-        return class_type, definition, None
+            return class_type, None, str(exc), True
+        return class_type, definition, None, False
 
     def _upload_conflict(
         self,
@@ -1783,22 +1773,6 @@ class WorkflowCatalog:
         return [
             f"{contract_path.name}: 工具名 {contract.name} 与 {', '.join(others)} 重复"
         ]
-
-
-def _remote_reachability(
-    node_defs: dict[str, dict[str, Any]],
-    failures: dict[str, str],
-) -> tuple[bool, str]:
-    if (
-        not node_defs
-        and failures
-        and all(
-            not reason.startswith("ComfyUI 未返回节点类型")
-            for reason in failures.values()
-        )
-    ):
-        return False, next(iter(failures.values()))
-    return True, ""
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:

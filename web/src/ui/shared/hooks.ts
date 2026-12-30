@@ -31,7 +31,7 @@ export function useMediaQuery(query: string): boolean {
   return matches;
 }
 
-function applyTheme(dark: boolean): void {
+export function applyTheme(dark: boolean): void {
   const root = document.documentElement;
   const theme = dark ? "dark" : "light";
   root.classList.add("theme-switching");
@@ -47,16 +47,19 @@ export function useThemeSync(bridge: PluginBridge | null): void {
     const paramTheme = params.get("theme");
     const mql = window.matchMedia("(prefers-color-scheme: dark)");
 
+    const ctxDark = bridge?.getContext?.()?.isDark;
     const initDark =
-      paramTheme === "dark"
-        ? true
-        : paramTheme === "light"
-          ? false
-          : document.documentElement.getAttribute("data-theme") === "dark"
-            ? true
-            : document.documentElement.getAttribute("data-theme") === "light"
-              ? false
-              : mql.matches;
+      typeof ctxDark === "boolean"
+        ? ctxDark
+        : paramTheme === "dark"
+          ? true
+          : paramTheme === "light"
+            ? false
+            : document.documentElement.getAttribute("data-theme") === "dark"
+              ? true
+              : document.documentElement.getAttribute("data-theme") === "light"
+                ? false
+                : mql.matches;
     applyTheme(initDark);
 
     const onContext = (ctx: BridgeContext | null) => {
@@ -88,7 +91,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       return true;
     }
   } catch {
-    // 回退到传统复制逻辑
   }
   try {
     const ta = document.createElement("textarea");

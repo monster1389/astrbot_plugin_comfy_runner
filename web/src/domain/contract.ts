@@ -409,15 +409,16 @@ export function contractToDraft(
   rawContract: ContractData | null,
   stem: string,
   nodes: readonly WorkflowNode[],
+  prevDraft?: ContractDraft | null,
 ): ContractDraft {
   const source = rawContract ?? createDraftContract(stem, nodes);
   return {
     name: typeof source.name === "string" ? source.name : suggestToolName(stem),
     description: typeof source.description === "string" ? source.description : "",
     model_visible: Boolean(source.model_visible),
-    inputs: inputRowsFromContract(source.inputs, nodes),
-    outputs: outputRowsFromContract(source.outputs),
-    loras: loraRowsFromContract(source.loras),
+    inputs: inputRowsFromContract(source.inputs, nodes, prevDraft?.inputs),
+    outputs: outputRowsFromContract(source.outputs, prevDraft?.outputs),
+    loras: loraRowsFromContract(source.loras, prevDraft?.loras),
   };
 }
 
@@ -429,11 +430,25 @@ function normalizeOutputType(value: unknown): OutputType {
   return OUTPUT_TYPES.includes(value as OutputType) ? (value as OutputType) : "image";
 }
 
+function reuseUidByKey(
+  prev: readonly { uid: string; key: string }[] | undefined,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!prev) return map;
+  for (const row of prev) {
+    const k = row.key.trim();
+    if (k && !map.has(k)) map.set(k, row.uid);
+  }
+  return map;
+}
+
 function inputRowsFromContract(
   inputs: Record<string, ContractInputSpec> | undefined,
   nodes: readonly WorkflowNode[],
+  prevRows?: readonly InputDraftRow[],
 ): InputDraftRow[] {
   if (!inputs || typeof inputs !== "object") return [];
+  const uidMap = reuseUidByKey(prevRows);
   return Object.entries(inputs).map(([key, spec]) => {
     const type = normalizeInputType(spec.type);
     const node = String(spec.target?.node ?? "");
@@ -446,7 +461,7 @@ function inputRowsFromContract(
         ? formatDefaultEditable(orig.value, type)
         : "";
     return {
-      uid: makeRowId("in"),
+      uid: uidMap.get(key.trim()) ?? makeRowId("in"),
       key,
       type,
       description: String(spec.description ?? ""),
@@ -467,10 +482,12 @@ function inputRowsFromContract(
 
 function outputRowsFromContract(
   outputs: Record<string, ContractOutputSpec> | undefined,
+  prevRows?: readonly OutputDraftRow[],
 ): OutputDraftRow[] {
   if (!outputs || typeof outputs !== "object") return [];
+  const uidMap = reuseUidByKey(prevRows);
   return Object.entries(outputs).map(([key, spec]) => ({
-    uid: makeRowId("out"),
+    uid: uidMap.get(key.trim()) ?? makeRowId("out"),
     key,
     type: normalizeOutputType(spec.type),
     node: String(spec.target?.node ?? ""),
@@ -480,10 +497,12 @@ function outputRowsFromContract(
 
 function loraRowsFromContract(
   loras: Record<string, ContractLoraSpec> | undefined,
+  prevRows?: readonly LoraDraftRow[],
 ): LoraDraftRow[] {
   if (!loras || typeof loras !== "object") return [];
+  const uidMap = reuseUidByKey(prevRows);
   return Object.entries(loras).map(([key, spec]) => ({
-    uid: makeRowId("lora"),
+    uid: uidMap.get(key.trim()) ?? makeRowId("lora"),
     key,
     description: String(spec.description ?? ""),
     node: String(spec.target?.node ?? ""),
@@ -735,7 +754,27 @@ export function applyRemoteFieldToRow(
   return next;
 }
 
-function buildInputSpec(row: InputDraftRow): ContractInputSpec {
+function parseStrictLimit(
+  raw: string,
+  integerOnly: boolean,
+  nonNegative: boolean,
+  fieldLabel: string,
+): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  const valid =
+    Number.isFinite(num) &&
+    (!integerOnly || Number.isInteger(num)) &&
+    (!nonNegative || num >= 0);
+  if (!valid) {
+    throw new Error(`${fieldLabel} 必须是合法${nonNegative ? "非负" : ""}${integerOnly ? "整数" : "数字"}`);
+  }
+  return num;
+}
+
+function buildInputSpec(row: InputDraftRow, strict: boolean): ContractInputSpec {
+  const label = row.key.trim() ? `参数 ${row.key.trim()}` : "未命名参数";
   const spec: ContractInputSpec = {
     type: row.type,
     description: row.description.trim(),
@@ -747,21 +786,38 @@ function buildInputSpec(row: InputDraftRow): ContractInputSpec {
     spec.required = true;
   }
   if (supportsEnum(row.type) && row.enumText.trim()) {
-    const { values } = parseEnumValues(row.enumText, row.type);
+    const { values, invalid } = parseEnumValues(row.enumText, row.type);
+    if (strict && invalid.length > 0) {
+      throw new Error(`${label} 的枚举项包含非法 ${row.type} 值：${invalid.slice(0, 3).join("、")}`);
+    }
     if (values.length > 0) {
       spec.enum = values;
     }
   }
   if (supportsTextLength(row.type)) {
-    const minL = parseLimitNumber(row.minLength, true);
-    const maxL = parseLimitNumber(row.maxLength, true);
+    const minL = strict
+      ? parseStrictLimit(row.minLength, true, true, `${label} 的最小长度`)
+      : parseLimitNumber(row.minLength, true);
+    const maxL = strict
+      ? parseStrictLimit(row.maxLength, true, true, `${label} 的最大长度`)
+      : parseLimitNumber(row.maxLength, true);
+    if (strict && minL !== undefined && maxL !== undefined && minL > maxL) {
+      throw new Error(`${label} 的最小长度不能大于最大长度`);
+    }
     if (minL !== undefined) spec.minLength = minL;
     if (maxL !== undefined) spec.maxLength = maxL;
   }
   if (supportsNumberBounds(row.type)) {
     const isInt = row.type === "integer";
-    const minV = parseLimitNumber(row.minimum, isInt);
-    const maxV = parseLimitNumber(row.maximum, isInt);
+    const minV = strict
+      ? parseStrictLimit(row.minimum, isInt, false, `${label} 的最小值`)
+      : parseLimitNumber(row.minimum, isInt);
+    const maxV = strict
+      ? parseStrictLimit(row.maximum, isInt, false, `${label} 的最大值`)
+      : parseLimitNumber(row.maximum, isInt);
+    if (strict && minV !== undefined && maxV !== undefined && minV > maxV) {
+      throw new Error(`${label} 的最小值不能大于最大值`);
+    }
     if (minV !== undefined) spec.minimum = minV;
     if (maxV !== undefined) spec.maximum = maxV;
   }
@@ -786,7 +842,7 @@ export function draftToContract(draft: ContractDraft): ContractData {
     const key = row.key.trim();
     if (!key) throw new Error("存在未填写参数名的参数映射");
     if (key in inputs) throw new Error(`参数名 ${key} 重复`);
-    inputs[key] = buildInputSpec(row);
+    inputs[key] = buildInputSpec(row, true);
   }
 
   const outputs: Record<string, ContractOutputSpec> = {};
@@ -836,7 +892,7 @@ export function draftToSafeContract(draft: ContractDraft): ContractData {
   draft.inputs.forEach((row, index) => {
     const key = row.key.trim() || `param_${index + 1}`;
     const safeKey = key in inputs ? `${key}_${index + 1}` : key;
-    inputs[safeKey] = buildInputSpec(row);
+    inputs[safeKey] = buildInputSpec(row, false);
   });
 
   const outputs: Record<string, ContractOutputSpec> = {};

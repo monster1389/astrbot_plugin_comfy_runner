@@ -79,7 +79,7 @@ export function ModelInspectView({
             </h4>
             {localPreview.visibleRows.length === 0 ? (
               <div class="rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-5 text-center text-[12.5px] text-[var(--muted)]">
-                没有对模型公开的输入参数
+                没有对模型可见的输入参数
               </div>
             ) : (
               <div class="overflow-x-auto rounded-lg border border-[var(--border)]">
